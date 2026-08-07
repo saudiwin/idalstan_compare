@@ -1,0 +1,381 @@
+---
+title: "Revision Memo: Math and Simulation Corrections"
+subtitle: "For *Generalized Ideal Point Models for Noisy Dynamic Measures in the Social Sciences*"
+author: "Review notes"
+date: last-modified
+date-format: long
+format:
+  html:
+    toc: true
+    number-sections: true
+    html-math-method: katex
+  pdf:
+    toc: true
+    number-sections: true
+    header-includes: |
+      \usepackage{amsmath}
+      \usepackage[margin=1in]{geometry}
+---
+
+## How to use this memo
+
+Each item below gives the **location** in the manuscript, the **issue**, the
+**original** formula or text as written, and a **corrected** version that can
+be copied directly into the `.qmd` source. Items are grouped as: (1) genuine
+errors in the equations, (2) notation inconsistencies, (3) simulation setup,
+and (4) a clarity fix. Where a fix also resolves a specific reviewer
+objection, that is noted.
+
+The LaTeX below uses the same conventions as the manuscript (e.g. `\propto`,
+`logit^{-1}`, the `{#eq-...}` cross-reference labels). Display equations are
+written so they can be pasted in place of the originals.
+
+---
+
+# Errors in the equations
+
+## Basic likelihood is not the likelihood {#sec-eq-basic}
+
+**Location:** Eq. `eq-basic`, line 149.
+
+**Issue:** As written, the right-hand side is the probability that *every*
+observation equals 1, not the data likelihood. The Bernoulli outcomes must
+enter as exponents. The left-hand label `L(Y_{ijt}=1)` should be `L(Y \mid \theta)`.
+This is the "sloppy notation" Reviewer 3 said made the model hard to follow.
+
+**Original:**
+
+$$
+L(Y_{ijt}=1) = \prod^{I}_{i=1}\prod^{T}_{t=1} \prod^{J}_{j=1} logit^{-1}(\gamma_j \alpha_{it} - \beta_j)
+$$
+
+**Corrected:**
+
+$$
+L(Y \mid \theta) = \prod_{i=1}^{I}\prod_{t=1}^{T}\prod_{j=1}^{J}
+p_{ijt}^{\,Y_{ijt}}\,(1 - p_{ijt})^{\,1 - Y_{ijt}},
+\qquad
+p_{ijt} = logit^{-1}(\gamma_j \alpha_{it} - \beta_j)
+$$ {#eq-basic}
+
+*(If only observed person–item–time triples are modeled, restrict the product
+to the observed set rather than the full $I\times T\times J$ grid.)*
+
+## B-spline (Cox–de Boor) recursion {#sec-eq-spline}
+
+**Location:** Line 199.
+
+**Issue:** Two typos. The first basis term must drop the degree by one
+($B_{s,d-1}$, not $B_{s,d}$), and the closing parenthesis is misplaced so that
+$(1-\omega_{s+1,d})$ is the weight multiplying $B_{s+1,d-1}$. As written the
+expression is self-referential. The $\omega$ definition on line 204 is already
+correct and matches Kharratzadeh (2017).
+
+**Original:**
+
+$$
+B_{s,d}(t) = \omega_{s,d} B_{s,d}(t) + (1 - \omega_{s+1,d}B_{s+1,d-1}(t))
+$$
+
+**Corrected:**
+
+$$
+B_{s,d}(t) = \omega_{s,d}\, B_{s,d-1}(t) + (1 - \omega_{s+1,d})\, B_{s+1,d-1}(t)
+$$
+
+with (unchanged):
+
+$$
+\omega_{s,d} = \begin{cases}
+\dfrac{t-q_s}{q_{s+d-1}-q_s}, & \text{if } q_s \neq q_{s+d-1} \\[2mm]
+0, & \text{otherwise.}
+\end{cases}
+$$
+
+## Gaussian-process noise term {#sec-eq-gpcov}
+
+**Location:** Eq. `eq-gpcov`, line 234.
+
+**Issue:** The noise variance is added to *every* entry of the covariance,
+which inflates all covariances rather than only the variances. It belongs on
+the diagonal via a Kronecker delta. Indexing the noise by $t$
+($\sigma^2_{x_t}$) also implies per-time-point heteroscedastic noise, which is
+not intended and would not be identified; use a single scalar $\sigma^2_n$.
+
+**Original:**
+
+$$
+k_t(x_t,x_{t'}) = \sigma^2_f\, e^{-\frac{(x_t - x_{t'})^2}{2l^2}} + \sigma^2_{x_t}
+$$
+
+**Corrected:**
+
+$$
+k(t,t') = \sigma^2_f\, e^{-\frac{(t - t')^2}{2 l^2}} + \sigma^2_n\, \delta_{t,t'}
+$$ {#eq-gpcov}
+
+where $\delta_{t,t'} = 1$ if $t = t'$ and $0$ otherwise.
+
+## GP defined over ideal points instead of time {#sec-eq-gp}
+
+**Location:** Eq. `eq-gp` (line 230), lines 240–242.
+
+**Issue:** The kernel's *inputs* are the time points; the ideal points are the
+GP *output* $f(\cdot)$. As written, the covariance is a function of the very
+quantity being modeled, which is circular and likely underlies Reviewer 3's
+doubt about identification. The instruction to "replace the observed $x_t$ with
+the latent ideal points $\alpha_{it}$" should replace the *output*
+$f(x_t)$ with $\alpha_{it}$, keeping time as the kernel input.
+
+**Original (Eq. `eq-gp`):**
+
+$$
+f(x_t) \sim N(\mu(f(x_t)),\Sigma(f(x_t)))
+$$
+
+**Corrected (Eq. `eq-gp`):**
+
+$$
+f(x) \sim N\big(\mu(x),\, K(x,x')\big), \qquad [K(x,x')]_{t,t'} = k(t,t')
+$$ {#eq-gp}
+
+**Original (line 242):**
+
+$$
+\alpha_{it} \sim N(0,k_t(\alpha_{it},\alpha_{it'}))
+$$
+
+**Corrected (line 242):**
+
+$$
+\alpha_{i,\cdot} \sim N(0,\, K_i), \qquad [K_i]_{t,t'} = k(t,t')
+$$
+
+**Prose fix (lines 228, 240):** state that the mean and covariance are functions
+of the *inputs* (time points), and that adapting the GP to ideal points
+replaces the GP output, not the kernel input. Suggested replacement for the
+sentence at line 240: "To employ the GP as a time process for ideal points, we
+let the GP output be the latent trajectory $\alpha_{i,\cdot}$ while the kernel
+continues to take the time points as inputs."
+
+## AR(1) long-run mean is misstated {#sec-ar1-mean}
+
+**Location:** Line 189.
+
+**Issue:** For $\alpha_{it} = \delta_i + \psi_i\alpha_{it-1} + \sigma_i\epsilon_{it}$,
+the stationary (long-run) mean is $\delta_i/(1-\psi_i)$, not $\delta_i$.
+$\delta_i$ equals the mean only when $\psi_i = 0$. This matters because the
+mean-reverting property of the AR(1) is something the paper (and Reviewer 2)
+lean on.
+
+**Original:** "...the series is stationary and will always return or decay to
+the long-term mean of the series $\delta_i$."
+
+**Corrected:** "...the series is stationary and will always return or decay to
+the long-term mean of the series, $\dfrac{\delta_i}{1-\psi_i}$."
+
+---
+
+# Notation inconsistencies
+
+## Missing-data hurdle model {#sec-eq-inflate2}
+
+**Location:** Eq. `eq-inflate2`, lines 262–267.
+
+**Issues:**
+
+1. The product is $\prod_i \prod_j$ but the outcome carries a $t$ index
+   ($Y_{ijtr}$); the $\prod_t$ is missing (cf. `eq-basic`).
+2. The latent trait appears as $\alpha_i'$ in the $r=0$ branch but
+   $\alpha_{it}'$ in the $r=1$ branch — make them consistent.
+3. The prime on $\alpha'$ is never defined and is meaningless as a transpose in
+   a one-dimensional model. The prose (line 269) says the *same* $\alpha_{it}$
+   enters both stages, which contradicts a distinct primed parameter — drop the
+   prime.
+4. $L(\cdot)$ appears on both sides of its own definition. Name the inner
+   outcome likelihood distinctly (it is the `eq-basic` Bernoulli term,
+   $p_{ijt}$).
+
+**Original:**
+
+$$
+L(Y_{ijtr}|\alpha_{it},\gamma_j,\beta_j,\nu_j,\omega_j) =
+\prod^{I}_{i=1} \prod^{J}_{j=1}
+\begin{cases}
+\zeta(\alpha_{i}'\nu_j - \omega_j ) & \text{if } r=0 \\
+(1-\zeta(\alpha_{it}'\nu_j - \omega_j))\,L(Y_{ijtr}|\alpha_{it},\gamma_j,\beta_j) & \text{if } r=1
+\end{cases}
+$$
+
+**Corrected:**
+
+$$
+L(Y_{ijtr} \mid \alpha_{it},\gamma_j,\beta_j,\nu_j,\omega_j) =
+\prod_{i=1}^{I} \prod_{t=1}^{T} \prod_{j=1}^{J}
+\begin{cases}
+\zeta(\alpha_{it}\nu_j - \omega_j) & \text{if } r=0 \\[2mm]
+\big(1-\zeta(\alpha_{it}\nu_j - \omega_j)\big)\, p_{ijt}^{\,Y_{ijt}}(1-p_{ijt})^{1-Y_{ijt}} & \text{if } r=1
+\end{cases}
+$$ {#eq-inflate2}
+
+where $\zeta(\cdot)$ is the inverse-logit function and
+$p_{ijt} = logit^{-1}(\gamma_j\alpha_{it}-\beta_j)$ as in @eq-basic.
+
+*Note (not a math fix):* Reviewer 3 disputes the "non-ignorable" label because
+missingness here depends on the latent $\alpha_{it}$ rather than an observed
+covariate. This is a substantive framing point to address in prose; the
+equation itself is internally consistent once the fixes above are made.
+
+## Overloaded symbol $Y$ {#sec-Y-overload}
+
+**Location:** `eq-basic` (measurement outcome) vs. Eqs. 9–10 (lines 304–306,
+downstream regression outcome).
+
+**Issue:** $Y_{ijt}$ is the Bernoulli measurement outcome, but $Y$ in the
+simulation is the Normal downstream regression outcome. The shared symbol led
+Reviewer 3 to read these as the same object and conclude the ideal-point
+outcome was being modeled as Normal ("a weird choice"). Rename the downstream
+outcome to defuse this.
+
+**Corrected (Eqs. 9–10):**
+
+$$
+\begin{aligned}
+X_{1,it} &\sim \text{Normal}(1 + 0.5\,\alpha_{it},\, 1)\\
+Z_{it} &\sim \text{Normal}(-2 + \beta_S\,\alpha_{it} X_{1,it} + 3 X_{1,it},\, 1)
+\end{aligned}
+$$
+
+*(Here $Z_{it}$ replaces $Y$ as the downstream outcome; see also @sec-sim-indices
+on the indices.)*
+
+## Three symbols for the GP residual variance {#sec-gp-symbols}
+
+**Location:** `eq-gpcov` ($\sigma^2_{x_t}$), line 238 ($\sigma^2_{ix_t}$),
+line 246 ($\sigma^2_{iY}$).
+
+**Issue:** One quantity, three symbols. Standardize to a single symbol
+throughout — suggested: $\sigma^2_{n}$ (or $\sigma^2_{i,n}$ if person-specific).
+Likewise the marginal-variance term appears as both $\sigma^2_f$ and
+$\sigma^2_{if}$ — pick one.
+
+**Also (line 238):** $\sigma^2_f$ is called the "marginal standard deviation"
+but is written as a variance. Either call it the marginal variance, or refer to
+$\sigma_f$ as the standard deviation.
+
+## Spline matrix dimensions {#sec-spline-dims}
+
+**Location:** Line 208.
+
+**Issue:** The text says $B$ has "number of columns $T$ and number rows equal
+to the order of the spline," but for $S_{q,d}(t) = B_{s,d}(t)A_i$ to work with
+$A_i$ of length "number of knots plus the degree" (line 212), $B$ must be
+$T \times (\text{number of basis functions})$, with the number of basis
+functions equal to knots $+$ degree — not the order.
+
+**Corrected prose:** "The resulting basis matrix is $T \times M$, where $M$ is
+the number of basis functions (equal to the number of knots plus the degree of
+the spline). The trajectory is generated by $S_{q,d}(t) = B_{s,d}(t)\,A_i$,
+where $A_i$ is the length-$M$ vector of spline coefficients."
+
+**Minor, same area:** the basis matrix is written $B_{q,d}$ in text (line 197)
+but $B_{s,d}$ in the equations — use $B_{s,d}$ throughout. And footnote 2 /
+`eq-Bayes` drops the $t$ index ($Pr(Y_{ij})$ vs. $Pr(Y_{ijt})$).
+
+---
+
+# Simulation setup
+
+## Indices on $X_1$ and $Z$ {#sec-sim-indices}
+
+**Location:** Eqs. 9–10, lines 304–306.
+
+**Issue:** $X_1$ and the downstream outcome are unindexed, which Reviewer 3
+flagged directly ("do they vary over $j$? over $i$ and $j$?"). Since
+$\alpha_{it}$ is on the right-hand side, they vary over $i$ and $t$. Add the
+indices (already reflected in the corrected Eqs. 9–10 in @sec-Y-overload):
+$X_{1,it}$ and $Z_{it}$.
+
+## Magnitude of $\beta_S$ {#sec-betaS}
+
+**Location:** Line 308.
+
+**Issue:** $\beta_S = 0.025$ sits on an interaction term ($\alpha_{it}X_{1,it}$)
+against a residual SD of 1, so the signal-to-noise for recovering its *sign* is
+very low for every method. This plausibly drives the weak downstream
+(S-error) performance that Reviewers 2 and 3 both flagged, making the
+pessimistic results read as a property of the design rather than of the
+competing estimators.
+
+**Suggested addition:** justify the magnitude, or add a sensitivity check
+across a small grid of values, e.g.
+
+```r
+beta_S_grid <- c(0.025, 0.1, 0.25, 0.5)
+```
+
+and report how S/M errors change across the grid.
+
+## Number of persons and replications {#sec-N-reps}
+
+**Location:** Lines 295, 314.
+
+**Issue:** 30 persons is small, and rank correlation (Kendall's $\tau$) is noisy
+at that $N$ — partly explaining Reviewer 2's concern about idealstan's own
+$\approx 0.7$ correlation with truth. The design also yields
+$5{,}760 / 288 = 20$ replications per cell, which is thin for the M/S
+statistics.
+
+**Suggested additions:**
+
+- A sentence near the figures noting that the $\tau$ ceiling is partly a
+  small-$N$ artifact, and ideally one condition at larger $N$ (e.g. 100 persons).
+- State the 20-replications-per-cell figure explicitly where the M/S errors are
+  presented, not only in passing.
+
+---
+
+# Clarity fix (resolves a reviewer objection)
+
+## Martin–Quinn description {#sec-mq}
+
+**Location:** Line 163.
+
+**Issue:** The statement is accurate — the Martin–Quinn random-walk model does
+produce one estimate per person per time point — but Reviewer 1 read it as
+implying the opposite. One added clause removes the ambiguity.
+
+**Original:** "This much more flexible model—at the cost of estimating one
+latent trait per person per time point—is quite helpful at determining the
+probable trend in ideal points over time because it imposes virtually no
+structure on the time-series trends..."
+
+**Corrected:** "This much more flexible model—the random-walk specification of
+Martin and Quinn (2002), which estimates one latent trait per person per time
+point—is quite helpful at determining the probable trend in ideal points over
+time because it imposes virtually no structure on the time-series trends. (The
+contrast here is with the polynomial/DW-NOMINATE approach, not with the
+granularity of Martin and Quinn's own estimates, which are likewise
+per-justice, per-term.)"
+
+---
+
+# Summary checklist
+
+| # | Location | Type | Resolves reviewer |
+|---|----------|------|-------------------|
+| @sec-eq-basic | Eq. `eq-basic`, l.149 | Error | R3 (notation) |
+| @sec-eq-spline | l.199 | Error | R3 (notation) |
+| @sec-eq-gpcov | Eq. `eq-gpcov`, l.234 | Error | — |
+| @sec-eq-gp | Eq. `eq-gp`, l.230/240–242 | Error | R3 (GP identification) |
+| @sec-ar1-mean | l.189 | Error | R2 (AR(1) interpretation) |
+| @sec-eq-inflate2 | Eq. `eq-inflate2`, l.262–267 | Notation | R2, R3 (indices) |
+| @sec-Y-overload | Eqs. 9–10 vs. `eq-basic` | Notation | R3 (Normal outcome) |
+| @sec-gp-symbols | l.234/238/246 | Notation | — |
+| @sec-spline-dims | l.208 | Notation | — |
+| @sec-sim-indices | Eqs. 9–10, l.304–306 | Simulation | R3 (indices) |
+| @sec-betaS | l.308 | Simulation | R2, R3 (poor recovery) |
+| @sec-N-reps | l.295, l.314 | Simulation | R2 (low correlation) |
+| @sec-mq | l.163 | Clarity | R1 (Martin–Quinn) |
+
+: Proposed edits {.striped}
