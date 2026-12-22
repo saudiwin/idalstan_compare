@@ -1,0 +1,13 @@
+task_id,group,run_tag,era,model_family,spec,discrim_corr,time_proc,const_type,person_sd,pin_concentration,discrim_bound,nchains,niters,warmup,time_var,time_center_cutoff,gp_rho,gp_alpha,gp_nugget,seed
+1,rw,unga_full_grmmix_mar_indep_rw_mcmc,full,grm_mixed,mar,0,random_walk,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202601
+2,rw,unga_full_grmmix_all_abs_indep_rw_mcmc,full,grm_mixed,all_abs,0,random_walk,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202602
+3,rw,unga_full_grmmix_all_abs_corr_rw_mcmc,full,grm_mixed,all_abs,1,random_walk,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202603
+4,rw,unga_full_grmmix_strategic_abs_corr_rw_mcmc,full,grm_mixed,strategic_abs,1,random_walk,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202604
+5,rw,unga_full_grmmix_strict_strategic_indep_rw_mcmc,full,grm_mixed,strict_strategic_abs,0,random_walk,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202605
+6,rw,unga_full_grmmix_strict_strategic_corr_rw_mcmc,full,grm_mixed,strict_strategic_abs,1,random_walk,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202606
+7,gp,unga_full_grmmix_mar_indep_gp_mcmc,full,grm_mixed,mar,0,GP,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202607
+8,gp,unga_full_grmmix_all_abs_indep_gp_mcmc,full,grm_mixed,all_abs,0,GP,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202608
+9,gp,unga_full_grmmix_all_abs_corr_gp_mcmc,full,grm_mixed,all_abs,1,GP,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202609
+10,gp,unga_full_grmmix_strategic_abs_corr_gp_mcmc,full,grm_mixed,strategic_abs,1,GP,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202610
+11,gp,unga_full_grmmix_strict_strategic_indep_gp_mcmc,full,grm_mixed,strict_strategic_abs,0,GP,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202611
+12,gp,unga_full_grmmix_strict_strategic_corr_gp_mcmc,full,grm_mixed,strict_strategic_abs,1,GP,items,1,5000,5,4,1000,1000,10,100,0.1,1.5,0.05,202612
