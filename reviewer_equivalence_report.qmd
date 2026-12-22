@@ -1,0 +1,574 @@
+---
+title: "Is idealstan's Missing-Data Model Equivalent to Existing Models?"
+subtitle: "A check of the reviewer's claim against Goplerud's stick-breaking model and binary IRT on doubled data"
+author: "Bob Kubinec"
+date: last-modified
+date-format: long
+references:
+  - id: goplerud2019
+    type: article-journal
+    author:
+      - family: Goplerud
+        given: Max
+    title: "A Multinomial Framework for Ideal Point Estimation"
+    container-title: Political Analysis
+    volume: 27
+    issue: 1
+    page: 69-89
+    issued:
+      date-parts: [[2019]]
+    DOI: 10.1017/pan.2018.31
+format:
+  html:
+    toc: true
+    number-sections: true
+    html-math-method: katex
+    embed-resources: true
+  pdf:
+    toc: true
+    number-sections: true
+    header-includes: |
+      \usepackage{amsmath}
+      \usepackage[margin=1in]{geometry}
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(knitr)
+
+res <- readRDS("data/reviewer_equivalence_sims.rds")
+s <- res$settings
+n_mc_draws <- if (is.null(s$n_mc_draws)) 250 else s$n_mc_draws
+
+fmt <- function(x, d = 2) formatC(x, format = "f", digits = d)
+pct <- function(x, d = 0) paste0(formatC(100 * x, format = "f", digits = d), "%")
+rng <- function(x, d = 2) {
+  lo <- fmt(min(x), d)
+  hi <- fmt(max(x), d)
+  if (lo == hi) lo else paste0(lo, "–", hi)
+}
+
+est_labels <- c(
+  idealstan_hurdle       = "idealstan hurdle",
+  idealstan_doubled      = "idealstan binary, doubled data",
+  emirt_doubled          = "emIRT binIRT, doubled data",
+  mirt_sb_abstain_first  = "Goplerud mIRT, abstain first",
+  mirt_sb_abstain_middle = "Goplerud mIRT, abstain middle",
+  idealstan_observed     = "idealstan binary, observed votes only",
+  emirt_observed         = "emIRT binIRT, observed votes only"
+)
+dgp_labels <- c(
+  idealstan_hurdle        = "idealstan hurdle",
+  goplerud_stick_breaking = "Goplerud stick-breaking",
+  doubled_binary          = "Doubled binary"
+)
+# estimators whose likelihood is the idealstan hurdle likelihood (emIRT with
+# a probit rather than logit link)
+equivalent <- c("idealstan_hurdle", "idealstan_doubled", "emirt_doubled",
+                "mirt_sb_abstain_first")
+
+rec_all <- res$recovery
+if (!"tries" %in% names(rec_all)) rec_all$tries <- NA_integer_
+rec_all <- rec_all %>%
+  mutate(estimator = factor(estimator, names(est_labels)),
+         dgp = factor(dgp, names(dgp_labels)))
+
+# Fits still in a reflected local mode after max_tries attempts are an
+# estimation failure, not a property of the model; they are reported in the
+# text and excluded from the summaries.
+n_refit <- sum(rec_all$tries > 1, na.rm = TRUE)
+is_idealstan <- str_detect(rec_all$estimator, "^idealstan")
+n_idealstan <- sum(is_idealstan)
+n_refit_idealstan <- sum(rec_all$tries[is_idealstan] > 1, na.rm = TRUE)
+refit_by_est <- rec_all %>%
+  filter(str_detect(estimator, "^idealstan")) %>%
+  group_by(estimator) %>%
+  summarise(n = n(), refit = sum(tries > 1, na.rm = TRUE)) %>%
+  mutate(txt = paste0(est_labels[as.character(estimator)], " ", refit, " of ", n)) %>%
+  pull(txt) %>% paste(collapse = "; ")
+local_fits <- filter(rec_all, cor_true < 0)
+n_local <- nrow(local_fits)
+local_text <- local_fits %>%
+  transmute(txt = paste0(est_labels[as.character(estimator)], ", ",
+                         dgp_labels[as.character(dgp)], " DGP, replication ", sim)) %>%
+  pull(txt) %>% paste(collapse = "; ")
+rec <- filter(rec_all, cor_true > 0)
+ok <- transmute(rec, sim, dgp = as.character(dgp), estimator = as.character(estimator))
+
+rec_means <- rec %>%
+  group_by(dgp, estimator) %>%
+  summarise(cor_true = mean(cor_true), rmse_affine = mean(rmse_affine),
+            cor_miss_discrim = mean(cor_miss_discrim),
+            seconds = mean(seconds), .groups = "drop")
+
+hurdle_ok <- ok %>% filter(estimator == "idealstan_hurdle") %>% select(sim, dgp)
+agr <- res$agreement %>%
+  filter(estimator_1 == "idealstan_hurdle", estimator_2 != "idealstan_hurdle") %>%
+  semi_join(ok, by = c("sim", "dgp", "estimator_2" = "estimator")) %>%
+  semi_join(hurdle_ok, by = c("sim", "dgp")) %>%
+  mutate(estimator = factor(estimator_2, names(est_labels)),
+         dgp = factor(dgp, names(dgp_labels)))
+
+# headline numbers used in the text
+max_ll_diff <- max(abs(res$part_a$diff_from_idealstan))
+gop_ll <- res$part_a %>% filter(model == "goplerud_reported_log_lik") %>% pull(log_lik)
+abst_rate <- mean(distinct(rec, sim, dgp, abstention_rate)$abstention_rate)
+eq_means <- filter(rec_means, estimator %in% equivalent)$cor_true
+obs_means <- filter(rec_means, str_detect(estimator, "observed"))$cor_true
+mid_means <- filter(rec_means, estimator == "mirt_sb_abstain_middle")$cor_true
+spread_by_est <- rec_means %>%
+  group_by(estimator) %>%
+  summarise(spread = max(cor_true) - min(cor_true))
+dgp_spread <- max(filter(spread_by_est, estimator %in% equivalent)$spread)
+dgp_spread_obs <- max(filter(spread_by_est, str_detect(estimator, "observed"))$spread)
+# paired DGP differences: each replication uses the same true parameters for
+# all three DGPs, so differences across DGPs within a replication are paired
+paired_z <- rec %>%
+  select(sim, dgp, estimator, cor_true) %>%
+  pivot_wider(names_from = dgp, values_from = cor_true) %>%
+  pivot_longer(c(goplerud_stick_breaking, doubled_binary),
+               names_to = "vs", values_to = "cor_vs") %>%
+  mutate(diff = cor_vs - idealstan_hurdle) %>%
+  group_by(estimator, vs) %>%
+  summarise(z = mean(diff, na.rm = TRUE) /
+              (sd(diff, na.rm = TRUE) / sqrt(sum(!is.na(diff)))),
+            .groups = "drop")
+max_z_obs <- max(abs(filter(paired_z, str_detect(estimator, "observed"))$z))
+obs_min <- min(filter(rec, str_detect(estimator, "observed"))$cor_true)
+agr_eq <- filter(agr, estimator %in% equivalent)$cor
+# hurdle vs. doubled posterior medians, where both fits are in the main mode
+both_ok <- ok %>%
+  filter(estimator %in% c("idealstan_hurdle", "idealstan_doubled")) %>%
+  count(sim, dgp) %>%
+  filter(n == 2)
+mad <- rec_all %>%
+  mutate(dgp = as.character(dgp)) %>%
+  distinct(sim, dgp, idealstan_hurdle_vs_doubled_mad) %>%
+  semi_join(both_ok, by = c("sim", "dgp")) %>%
+  pull(idealstan_hurdle_vs_doubled_mad)
+homog <- res$part_b$homogeneity_p
+# first replication in which every fit is in the main mode, for the scatter plot
+clean_sims <- rec_all %>%
+  group_by(sim) %>%
+  summarise(all_ok = all(cor_true > 0)) %>%
+  filter(all_ok) %>%
+  pull(sim)
+scatter_sim <- if (length(clean_sims) > 0) min(clean_sims) else min(rec_all$sim)
+# item-pinned idealstan fits are on the scale of the truth
+idealstan_sd <- res$estimates %>%
+  group_by(sim, dgp) %>%
+  summarise(across(c(idealstan_hurdle, idealstan_doubled, true_x), sd),
+            .groups = "drop")
+```
+
+# Summary
+
+The reviewer is right. For a static, one-dimensional binary model with a logit link, three models are the same function of the same parameters:
+
+- idealstan's missing-data ("inflated" or hurdle) model;
+- Goplerud's [-@goplerud2019] stick-breaking multinomial IRT model with abstention as the *first* category;
+- an ordinary binary 2PL IRT model fit to the reviewer's "doubled" data.
+
+This follows from the algebra in @sec-algebra and needs no approximation. The simulation confirms it in three ways:
+
+- **Exact likelihoods (@sec-part-a).** The three log-likelihoods evaluated on the same data agree to within `r formatC(max_ll_diff, format = "e", digits = 0)`. This holds both at the true parameters and at the estimates from Goplerud's own EM code. Goplerud's code reports a log-likelihood of `r fmt(gop_ll, 3)` at its estimates, identical to idealstan's formula at the same values.
+- **Same distribution (@sec-part-b).** Data simulated from the three generative processes at the same parameters cannot be told apart.
+- **Same estimates (@sec-part-c).**
+  - We ran `r s$n_sims` replication`r if (s$n_sims != 1) "s"` with `r s$n_persons` persons, `r s$n_items` items and about `r pct(abst_rate)` abstention.
+  - The four estimators that share the hurdle likelihood recover the true ideal points equally well whichever process generated the data, with mean correlations of `r rng(eq_means)`.
+  - Their ideal points correlate with idealstan's hurdle estimates at `r fmt(min(agr_eq), 3)` or higher.
+  - idealstan run on the doubled data gives essentially the same posterior as the idealstan hurdle model. The mean absolute difference in posterior medians is `r fmt(mean(mad), 3)` on a unit-SD scale, which is Monte Carlo error.
+
+The equivalence is not limited to binary outcomes. Every inflated model in idealstan's Stan code splits into a Bernoulli abstention term plus the outcome density on non-missing cells (@sec-general). So doubling the data reproduces idealstan's missing-data model for any outcome type, with static or time-varying ideal points. All that is needed is software that can fit the two item types with shared ideal points.
+
+**Implication:** the response should concede the point. idealstan's missing-data likelihood is not a methodological novelty in itself (@sec-implications).
+
+# The reviewer's claim
+
+> Further, while the paper's approach is reasonable, it can be implemented exactly in binary IRT software by doubling the data. That is, create a dataset where a "1" indicates voted, "0" indicates did not vote and then append this dataset to the existing data of observed votes. Thus, while the paper's focus on missing data is useful and it is nice that this package can handle it, it is a point that is already established in existing literature.
+
+The reviewer also points to the multinomial stick-breaking model of Goplerud [-@goplerud2019] as a second existing model that is identical to idealstan's.
+
+# The three models
+
+Index persons by $i$ and items by $j$. Define $r_{ij} = 1$ if person $i$ abstains on item $j$, and $y_{ij} \in \{0, 1\}$ as the vote when present (1 = yea).
+
+## idealstan's hurdle model
+
+$$
+\pi_{ij} = \Pr(r_{ij} = 1) = \text{logit}^{-1}(\nu_j x_i - \omega_j), \qquad
+p_{ij} = \Pr(y_{ij} = 1 \mid r_{ij} = 0) = \text{logit}^{-1}(\gamma_j x_i - \beta_j)
+$$
+
+$$
+L_{ij} = \pi_{ij}^{\,r_{ij}} \left[(1 - \pi_{ij})\, p_{ij}^{\,y_{ij}} (1 - p_{ij})^{1 - y_{ij}}\right]^{1 - r_{ij}}
+$$
+
+## Goplerud's stick-breaking model
+
+Goplerud orders the $K$ categories of an item and models each break of the "stick" with a logit:
+
+$$
+\sigma_{kij} = \text{logit}^{-1}(\kappa_{kj} + b_{kj} x_i), \qquad
+\Pr(y_{ij} = k) = \sigma_{kij} \prod_{n < k} (1 - \sigma_{nij}).
+$$
+
+With the ordering (abstain, yea, nay), this gives:
+
+- $\Pr(\text{abstain}) = \sigma_{1ij}$;
+- $\Pr(\text{yea}) = (1 - \sigma_{1ij})\sigma_{2ij}$;
+- $\Pr(\text{nay}) = (1 - \sigma_{1ij})(1 - \sigma_{2ij})$.
+
+Setting $b_{1j} = \nu_j$, $\kappa_{1j} = -\omega_j$, $b_{2j} = \gamma_j$ and $\kappa_{2j} = -\beta_j$ reproduces the hurdle probabilities exactly.
+
+## Doubled data
+
+Stack two binary items per original item and fit a standard 2PL to the $N \times 2J$ matrix:
+
+- **turnout$_j$:** $t_{ij} = 1 - r_{ij}$ for every cell, with $\Pr(t_{ij} = 1) = \text{logit}^{-1}(a_j x_i - d_j)$;
+- **vote$_j$:** $y_{ij}$, observed only where $t_{ij} = 1$, with $\Pr(y_{ij} = 1) = \text{logit}^{-1}(\gamma_j x_i - \beta_j)$.
+
+Coding turnout as 1 = voted reverses the sign of the abstention parameters: $a_j = -\nu_j$ and $d_j = -\omega_j$.
+
+# Why they are the same {#sec-algebra}
+
+The log of the hurdle likelihood separates into two Bernoulli log-likelihoods:
+
+$$
+\log L_{ij} =
+\underbrace{r_{ij} \log \pi_{ij} + (1 - r_{ij}) \log (1 - \pi_{ij})}_{\text{Bernoulli: did } i \text{ abstain?}}
+\; + \;
+(1 - r_{ij}) \underbrace{\left[y_{ij} \log p_{ij} + (1 - y_{ij}) \log (1 - p_{ij})\right]}_{\text{Bernoulli: yea, given present}}
+$$
+
+- **Doubled data.** Summed over cells, the first term is the binary IRT log-likelihood of the turnout matrix. The second term is the binary IRT log-likelihood of the observed votes. Both terms depend on the same $x_i$. A binary IRT program fit to the doubled data therefore maximizes, or samples from, exactly this sum.
+- **Stick-breaking.** Goplerud's Eq. 6 writes the stick-breaking likelihood as a product of Bernoulli terms, one per stick break. This is what makes his Pólya-Gamma EM work. With abstention first, the first break is $r_{ij}$ with probability $\pi_{ij}$. The second break is reached only when $r_{ij} = 0$, and it is the yea/nay vote with probability $p_{ij}$. This is the same likelihood, term by term.
+
+Three qualifications:
+
+1. **Abstention must be the first stick break.** With the ordering (yea, abstain, nay), $\Pr(\text{abstain}) = (1 - \sigma_{1ij})\sigma_{2ij}$. That is a product of two logits, not a single logit in $x_i$, so it is a different model. Swapping yea and nay after abstention only flips the signs of $b_{2j}$ and $\kappa_{2j}$. Goplerud treats the ordering as a modeling choice and reports that ideal points are robust to it. Our "abstain middle" estimator tests this.
+2. **The equivalence also holds for the posterior, given matched priors.** It is not just a property of the MLE. The `idealstan_doubled` estimator uses the same priors as the hurdle model to show this numerically.
+3. **The link function matters for exactness.** emIRT's `binIRT` uses a probit link, so it fits the probit version of the same model. It is included because it is the kind of off-the-shelf binary IRT software the reviewer has in mind.
+
+## Beyond binary outcomes {#sec-general}
+
+Nothing in the decomposition above depends on the outcome being binary. For any density $f$ of the non-missing outcome, the likelihood is
+$$
+L_{ij} = \pi_{ij}^{\,r_{ij}} \left[(1 - \pi_{ij}) f(y_{ij} \mid x_i)\right]^{1 - r_{ij}}.
+$$
+It separates the same way, into a Bernoulli turnout item plus an $f$-distributed item on present cells.
+
+idealstan's Stan code (`stan_files/chunks/model_types.stan`) implements every inflated model this way:
+
+- **model types:** binary (2), rating-scale ordinal (4), graded response (6), Poisson (8), normal (10) and lognormal (12);
+- **missing cells:** `1 ~ bernoulli_logit(pi2)`;
+- **non-missing cells:** `0 ~ bernoulli_logit(pi2)` plus the outcome density.
+
+The same code is used whether the ideal points are static or time-varying. In every case, then, the missing-data model is "doubled data" fit with shared ideal points. Only the static binary case is simulated here.
+
+# Simulation design
+
+The script is `sim_reviewer_equivalence.R`. True parameters for each replication come from `id_sim_gen(model_type = "binary", inflate = TRUE)` with these settings:
+
+```{r}
+#| label: tbl-settings
+#| tbl-cap: "Simulation settings."
+
+tribble(
+  ~Setting, ~Value,
+  "Persons x items", paste(s$n_persons, "x", s$n_items),
+  "Replications (Part C)", as.character(s$n_sims),
+  "Ideal points", paste0("N(0, ", s$dgp$ideal_pts_sd, ")"),
+  "Vote difficulty", paste0("N(0, ", s$dgp$diff_sd, ")"),
+  "Abstention difficulty mean", as.character(s$dgp$absence_diff_mean),
+  "Discriminations (vote and abstention)",
+  paste0("GenBeta(2, 2) on (", -s$dgp$discrim_bound, ", ", s$dgp$discrim_bound, ")"),
+  "idealstan estimation",
+  paste0(toupper(s$fit_method), ", ", s$idealstan$nchains, " chains x ",
+         s$idealstan$niters, " draws after ", s$idealstan$warmup, " warmup"),
+  "idealstan identification",
+  paste0("vote discriminations of the highest- and lowest-discrimination items ",
+         "pinned at their true values (GenBeta, concentration ",
+         s$idealstan$pin_phi, ")"),
+  "Seed", as.character(s$seed)
+) %>%
+  kable()
+```
+
+The simulation has three parts:
+
+- **Part A: exact likelihoods.** For one dataset, we compute the log-likelihood under each of the three models at the same parameter values. We use two sets of values: the truth, and the estimates from Goplerud's EM. We also compare with the log-likelihood that Goplerud's code reports.
+- **Part B: same distribution.** We draw `r n_mc_draws` datasets from each generator at the Part A parameters. We check each cell's outcome frequencies against the analytic probabilities, and run an item-level $\chi^2$ test that the three generators share the same outcome distribution. The generators are:
+  - idealstan's own outcome generator (`idealstan:::.binary`);
+  - Goplerud's stick-breaking draw, following the simulation loop in his replication code;
+  - two independent binary draws, turnout and vote, with the vote kept only when the person turned out.
+- **Part C: cross-fit.** Each replication generates one dataset from each of the three processes and fits all seven estimators to every dataset (@tbl-estimators).
+
+```{r}
+#| label: tbl-estimators
+#| tbl-cap: "Estimators fit in Part C."
+
+tribble(
+  ~Estimator, ~Data, ~`Relation to idealstan hurdle`,
+  est_labels[["idealstan_hurdle"]], "votes + abstentions", "reference (model_type 2)",
+  est_labels[["idealstan_doubled"]], "doubled", "same likelihood and priors",
+  est_labels[["emirt_doubled"]], "doubled", "same structure, probit link, EM",
+  est_labels[["mirt_sb_abstain_first"]], "votes + abstentions", "same likelihood, EM",
+  est_labels[["mirt_sb_abstain_middle"]], "votes + abstentions", "different model (ordering)",
+  est_labels[["idealstan_observed"]], "observed votes", "drops abstentions",
+  est_labels[["emirt_observed"]], "observed votes", "drops abstentions"
+) %>%
+  kable()
+```
+
+**Identification.**
+
+- **idealstan** fits pin item discriminations (`const_type = "items"`). In each replication, the items with the highest and lowest true vote discrimination $\gamma_j$ get tight GenBeta priors centered on their true values, with concentration `r s$idealstan$pin_phi` (prior SD of about 0.02). This follows `sim_compare_irt_dyn.R`.
+  - The hurdle and observed-only fits pin those items' vote discriminations.
+  - The doubled-data fit pins the matching `vote_` items, so all three fits use the same restriction.
+  - With the pins at true values, the idealstan ideal points are on the scale of the truth.
+- **emIRT and Goplerud's mIRT** are identified by their priors, up to sign.
+
+**Scoring.**
+
+- The EM estimates are sign-aligned using the persons with the highest and lowest true ideal points.
+- The idealstan estimates are not aligned: the pinned items fix their orientation, so a reflection shows up as a negative correlation.
+- Recovery is scored with affine-invariant measures, because the estimators put ideal points on different scales:
+  - the correlation with the true ideal points;
+  - the RMSE after regressing the truth on the estimate.
+- For the estimators that model abstention, the estimated abstention discriminations ($\nu_j$, sign-adjusted) are also correlated with the truth.
+
+**Local modes.** A fit can land in a reflected local mode, with the ideal points flipped relative to the pinned items (or, for the EM fits, relative to the reference persons). This gives a negative correlation with the truth. Such fits are re-run with a new seed, up to three attempts in total. This check uses the true ideal points, so it is not available with real data.
+
+```{r}
+#| label: local-modes
+#| results: asis
+
+if (n_refit == 0) {
+  cat("No fit needed a refit.\n")
+} else {
+  cat(paste0(
+    "- **How often it happened:** ", n_refit, " of ", nrow(rec_all),
+    " fits needed a refit. ", n_refit_idealstan, " of these were among the ",
+    n_idealstan, " idealstan MCMC fits (", pct(n_refit_idealstan / n_idealstan),
+    "; by estimator: ", refit_by_est, ").",
+    if (n_refit == n_refit_idealstan)
+      " The EM estimators (emIRT and Goplerud's mIRT) never needed one." else "",
+    "\n- **Outcome:** ",
+    if (n_local == 0) "every fit ended in the main mode after refitting." else
+      paste0(n_local, " fit", if (n_local > 1) "s", " remained in a local mode ",
+             "after three attempts (", local_text, "). ",
+             if (n_local > 1) "They are" else "It is",
+             " excluded from the summaries and figures below."),
+    "\n"))
+}
+```
+
+Most reflections occur in the two models with an abstention stage. In those models only 2 of the $2J$ discriminations are pinned, and none of the abstention discriminations are. The hurdle and doubled-data fits are affected at similar rates, so this does not bear on the equivalence question. But at these rates, applied item-pinned fits of the missing-data model should be checked for reflected chains, for example by running several chains from dispersed starting values and comparing them.
+
+# Results
+
+## Part A: the log-likelihoods are identical {#sec-part-a}
+
+```{r}
+#| label: tbl-part-a
+#| tbl-cap: "Log-likelihood of the same dataset under each model at the same parameters. Differences are relative to the idealstan hurdle likelihood."
+
+ll_labels <- c(
+  idealstan_hurdle          = "idealstan hurdle",
+  goplerud_stick_breaking   = "Goplerud stick-breaking (Eq. 6)",
+  doubled_binary            = "Binary 2PL on doubled data",
+  goplerud_reported_log_lik = "Goplerud mIRT code, reported log.lik"
+)
+
+res$part_a %>%
+  transmute(
+    Parameters = parameters,
+    Likelihood = ll_labels[model],
+    `Log-likelihood` = fmt(log_lik, 4),
+    `Difference` = ifelse(diff_from_idealstan == 0, "0",
+                          formatC(diff_from_idealstan, format = "e", digits = 1))
+  ) %>%
+  kable(align = "llrr")
+```
+
+The differences are floating-point rounding. Goplerud's own code computes the same objective as idealstan's hurdle likelihood. At his EM estimates, the value his code reports matches idealstan's formula evaluated at the mapped parameters.
+
+## Part B: the three generators produce the same distribution {#sec-part-b}
+
+```{r}
+#| label: tbl-part-b
+#| tbl-cap: !expr 'paste0("Cell-level calibration of ", n_mc_draws, " simulated datasets per generator against the analytic hurdle probabilities. If a generator matches, the mean squared z-score is about 1 and about 5% of cells have |z| > 1.96.")'
+
+res$part_b$calibration %>%
+  transmute(Generator = dgp_labels[dgp], Outcome = outcome,
+            `Mean squared z` = fmt(mean_z_sq),
+            `Share |z| > 1.96` = pct(share_abs_z_gt_1.96, 1),
+            `Max abs. error` = fmt(max_abs_error, 3)) %>%
+  kable(align = "llrrr")
+```
+
+The item-level $\chi^2$ test of equal outcome distributions across the three generators rejects at the 0.05 level for `r pct(mean(homog < 0.05, na.rm = TRUE))` of `r sum(!is.na(homog))` items. That is what chance alone would produce. The test pools counts over persons and draws, which makes it conservative.
+
+## Part C: all equivalent estimators recover the same ideal points {#sec-part-c}
+
+```{r}
+#| label: tbl-recovery
+#| tbl-cap: "Mean correlation of estimated with true ideal points, by data-generating process (columns) and estimator (rows). The last columns average over DGPs: correlation of estimated with true abstention discriminations, seconds per fit, and the share of fits that needed a refit."
+
+by_dgp <- rec_means %>%
+  select(dgp, estimator, cor_true) %>%
+  mutate(dgp = dgp_labels[as.character(dgp)]) %>%
+  pivot_wider(names_from = dgp, values_from = cor_true)
+
+pooled <- rec %>%
+  group_by(estimator) %>%
+  summarise(`Abstention discrim. r` = mean(cor_miss_discrim),
+            `Seconds` = mean(seconds)) %>%
+  left_join(rec_all %>% group_by(estimator) %>% summarise(Refit = mean(tries > 1)),
+            by = "estimator")
+
+left_join(by_dgp, pooled, by = "estimator") %>%
+  arrange(estimator) %>%
+  mutate(Estimator = est_labels[as.character(estimator)],
+         across(all_of(unname(dgp_labels)), ~ ifelse(is.na(.x), "–", fmt(.x, 3))),
+         `Abstention discrim. r` = ifelse(is.na(`Abstention discrim. r`), "",
+                                         fmt(`Abstention discrim. r`, 3)),
+         Seconds = format(signif(Seconds, 2), scientific = FALSE, drop0trailing = TRUE),
+         Refit = ifelse(is.na(Refit), "", pct(Refit))) %>%
+  select(Estimator, all_of(unname(dgp_labels)), `Abstention discrim. r`,
+         Seconds, Refit) %>%
+  kable(align = "lrrrrrr")
+```
+
+Three patterns are clear.
+
+**The DGP does not matter.** For the four equivalent estimators, the mean correlation with the truth varies by at most `r fmt(dgp_spread, 3)` across the three DGPs. A single model can only fit equally well no matter which of three processes generated the data if the processes are the same model. The observed-only estimators vary more across DGPs (up to `r fmt(dgp_spread_obs, 3)`), but their recovery is much noisier from dataset to dataset, with single replications as low as `r fmt(obs_min)`. Each replication uses the same true parameters for all three DGPs, so the differences can be compared within replications. Those paired differences are within `r fmt(max_z_obs, 1)` standard errors of zero.
+
+**The equivalent estimators match.**
+
+- The idealstan hurdle model, idealstan on doubled data, emIRT on doubled data and Goplerud's mIRT with abstention first all reach correlations of `r rng(eq_means)` with the truth.
+- They also recover the abstention discriminations equally well.
+- The idealstan hurdle and idealstan doubled fits differ in posterior median by `r fmt(mean(mad), 3)` on average. They are draws from the same posterior.
+- Because the pinned discriminations sit at their true values, the idealstan ideal points come out on roughly the scale of the truth. Their standard deviation averages `r fmt(mean(idealstan_sd$idealstan_hurdle))` (hurdle) and `r fmt(mean(idealstan_sd$idealstan_doubled))` (doubled), against `r fmt(mean(idealstan_sd$true_x))` for the true ideal points. The small shortfall is the usual shrinkage of posterior medians toward the prior.
+
+**Modeling abstention adds information, in this DGP.** Dropping abstentions lowers the correlation to `r rng(obs_means)`. Here abstention depends on $x_i$ but not on the vote itself, so the observed-vote likelihood is still correctly specified. The gap is the information in who abstains, not a bias correction. Goplerud's mIRT with abstention in the middle is a different model, yet it recovers the ideal points about as well (`r rng(mid_means)`). That is consistent with his finding that the ordering rarely matters much for ideal points.
+
+```{r}
+#| label: fig-recovery
+#| fig-cap: "Correlation of estimated with true ideal points. Grey points are individual replications; black points are means. Estimators above the dashed line share the idealstan hurdle likelihood; those below fit a different model."
+#| fig-width: 9
+#| fig-height: 3.8
+
+rec %>%
+  mutate(estimator = factor(est_labels[as.character(estimator)],
+                            rev(unname(est_labels))),
+         dgp = factor(paste("DGP:", dgp_labels[as.character(dgp)]),
+                      paste("DGP:", dgp_labels))) %>%
+  ggplot(aes(x = cor_true, y = estimator)) +
+  geom_hline(yintercept = 3.5, linetype = "dashed", colour = "grey60",
+             linewidth = 0.4) +
+  geom_point(alpha = 0.4, size = 1.4, colour = "grey55") +
+  stat_summary(fun = mean, geom = "point", size = 2.4, colour = "black") +
+  scale_x_continuous(breaks = seq(0, 1, by = 0.1)) +
+  facet_wrap(~dgp, nrow = 1) +
+  labs(x = "Correlation with true ideal points", y = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(),
+        panel.spacing.x = unit(1.5, "lines"))
+```
+
+### Agreement with the idealstan hurdle model
+
+```{r}
+#| label: tbl-agreement
+#| tbl-cap: "Correlation of each estimator's ideal points with the idealstan hurdle ideal points fit to the same dataset: mean over replications, with the minimum in parentheses."
+
+agr %>%
+  group_by(dgp, estimator) %>%
+  summarise(v = paste0(fmt(mean(cor), 3), " (", fmt(min(cor), 3), ")"),
+            .groups = "drop") %>%
+  mutate(dgp = dgp_labels[as.character(dgp)]) %>%
+  pivot_wider(names_from = dgp, values_from = v, values_fill = "–") %>%
+  arrange(estimator) %>%
+  mutate(estimator = est_labels[as.character(estimator)]) %>%
+  rename(Estimator = estimator) %>%
+  kable(align = "lrrr")
+```
+
+```{r}
+#| label: fig-scatter
+#| fig-cap: !expr 'paste0("Ideal points from each alternative estimator against the idealstan hurdle ideal points, replication ", scatter_sim, ", standardized within estimator. The grey line is the 45-degree line.")'
+#| fig-width: 10
+#| fig-height: 5.6
+
+res$estimates %>%
+  filter(sim == scatter_sim) %>%
+  group_by(dgp) %>%
+  mutate(across(all_of(names(est_labels)), ~ as.numeric(scale(.x)))) %>%
+  ungroup() %>%
+  pivot_longer(all_of(setdiff(names(est_labels), "idealstan_hurdle")),
+               names_to = "estimator", values_to = "estimate") %>%
+  mutate(estimator = factor(str_wrap(est_labels[estimator], 18),
+                            str_wrap(est_labels[-1], 18)),
+         dgp = factor(str_wrap(dgp_labels[dgp], 14),
+                      str_wrap(dgp_labels, 14))) %>%
+  ggplot(aes(x = idealstan_hurdle, y = estimate)) +
+  geom_abline(slope = 1, intercept = 0, colour = "grey70", linewidth = 0.4) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  scale_x_continuous(breaks = c(-2, 0, 2)) +
+  scale_y_continuous(breaks = c(-4, -2, 0, 2, 4)) +
+  facet_grid(dgp ~ estimator) +
+  labs(x = "idealstan hurdle (standardized)",
+       y = "Alternative estimator (standardized)") +
+  theme_minimal(base_size = 8) +
+  theme(panel.grid.minor = element_blank())
+```
+
+# What this means for the response {#sec-implications}
+
+1. **Concede the equivalence explicitly.**
+   - idealstan's missing-data likelihood is a stick-breaking multinomial model with abstention as the first break [@goplerud2019].
+   - It is also a binary IRT model on stacked turnout and vote indicators.
+   - This holds for every outcome type idealstan supports (@sec-general), not just binary votes.
+   - Arguing that the models differ would not survive a referee who runs the algebra in @sec-algebra.
+2. **Move the claim of novelty.** The missing-data model should not be presented as a methodological contribution. What idealstan adds is a single, fully Bayesian framework where this missingness model can be combined with:
+   - time-varying ideal points (random walk, AR(1), Gaussian process, splines);
+   - mixed outcome distributions;
+   - person and item covariates.
+
+   The doubled-data construction needs software that supports all of these at once.
+3. **Optionally, report the check.** A short SI paragraph with @tbl-part-a shows the reviewer the equivalence was verified rather than assumed.
+
+# Reproducing these results
+
+```{bash}
+#| eval: false
+#| echo: true
+
+# full study (results in data/reviewer_equivalence_sims.rds)
+NSIMS=10 NWORKERS=5 Rscript sim_reviewer_equivalence.R
+
+# render this report (reads data/reviewer_equivalence_sims.rds)
+quarto render reviewer_equivalence_report.qmd
+```
+
+**Environment variables.** The script reads `NSIMS`, `NPERSON`, `NITEM`, `METHOD` (`mcmc`, `pathfinder` or `laplace`), `NWORKERS`, `NMCDRAWS`, `SEED` and `OUTFILE`. `NWORKERS` runs replications in parallel. Each idealstan fit also uses two cores for its chains.
+
+**Caveats.**
+
+- **Goplerud's code** is not on CRAN. The script downloads `aux_mIRT_functions.R` from his replication archive (Harvard Dataverse, doi:10.7910/DVN/LD0ITE) into `goplerud_mIRT/`. The 2018 code uses dplyr verbs that are now defunct (`group_by_()` and `funs()`). Three text substitutions replace them with current equivalents when the code is loaded; the downloaded file is not modified.
+- **Categories that never occur.** Goplerud's code does not estimate a stick break for a category that never occurs on an item. The script fills such breaks with probability 0 or 1 before computing likelihoods.
+- **Discrimination bounds.** In idealstan 1.0, `irt_standard_map.stan` declares both discrimination vectors on $(-0.999, 0.999)$. `discrim_reg_upb`/`lb` and `discrim_miss_upb`/`lb` only set the support of the GenBeta prior, not the bounds of the parameter. The simulation therefore draws true discriminations on $(-1, 1)$, the `id_sim_gen` and `id_estimate` defaults. An earlier version of this script passed bounds of $\pm 2$ to `id_sim_gen`. That function honors the bounds it is given, so part of the truth fell outside the range `id_estimate` can fit.
+- **Scope.** The simulation covers only the static binary model. The extension to other outcomes and to time-varying ideal points (@sec-general) rests on the algebra and on idealstan's Stan code, not on simulation.
+
+# References {.unnumbered}
+
+::: {#refs}
+:::
