@@ -1,50 +1,58 @@
 #!/usr/bin/env Rscript
+# ------------------------------------------------------------------------------
+# run_slurm_sims.R
+#
+# Generic Slurm launcher matching the updated sim_compare_irt_dyn.R grid
+# (including true discrim_corr in {0, 0.5, 0.8} when missingness == 1, plus
+# paired missingness-indicator models and idealstan discrim_corr = TRUE fits).
+#
+# Note: For Texas A&M HPRC Grace, prefer the SLURM job array workflow in
+# sim_grace/submit_sim_array.slurm (which reads sim_grace/sim_grid.csv directly).
+# ------------------------------------------------------------------------------
 
-# Load necessary libraries
 library(tibble)
 library(dplyr)
 library(tidyr)
 library(purrr)
 
-# ------------------------------------------------------------------------------
-# Create a tibble where each row represents one simulation's parameters.
-# ------------------------------------------------------------------------------
-simulations <- expand_grid(nsims=20,
-                                     ntimes=1:3,
-                           true_coef=0.025,
-                           n_persons=c(60),
-                           n_items=c(100,200,300,400),
-                           time_points=c(10,20),
-                           time_sd=c(0.25,1),
-                           time_process=c("random","GP","splines","AR"),
-                           #time_process="AR",
-                           missingness=c(0,1)) %>% 
-  mutate(iter=1:n())
+miss_corr_grid <- bind_rows(
+  tibble(missingness = 0L, discrim_corr = 0.0, include_miss_items = 0L, fit_discrim_corr = 0L),
+  tibble(missingness = 1L, discrim_corr = c(0.0, 0.5, 0.8), include_miss_items = 1L, fit_discrim_corr = 1L)
+)
 
-# filter out ones already completed
+simulations <- expand_grid(
+  nsims        = 20L,
+  ntimes       = 1L,
+  true_coef    = 0.025,
+  n_persons    = 60L,
+  n_items      = c(100L, 200L, 300L, 400L),
+  time_points  = c(10L, 20L),
+  time_sd      = c(0.25, 1.0),
+  time_process = c("random", "GP", "splines", "AR")
+) %>%
+  crossing(miss_corr_grid) %>%
+  mutate(iter = row_number())
 
-miss_sims <- readRDS("miss_sims.rds")
+# Filter out completed iterations if miss_sims.rds exists
+if (file.exists("data/sim_v2_summary/miss_sims.rds")) {
+  miss_sims <- readRDS("data/sim_v2_summary/miss_sims.rds")
+  simulations <- filter(simulations, iter %in% miss_sims$iter)
+}
 
-simulations <- filter(simulations, 
-                      iter %in% miss_sims$iter)
-
-# For debugging: print the tibble of simulation parameters
 print(simulations)
 
-# ------------------------------------------------------------------------------
-# Define a function to submit one Slurm job given a row from the tibble.
-#
-# The function constructs an sbatch command that passes the parameters via
-# the --export flag. Note that we convert logical values (missingness) to
-# integers (0/1) for export.
-# ------------------------------------------------------------------------------
 submit_slurm_job <- function(sim_row) {
-  # Build the command string using sprintf for clarity
   cmd <- sprintf(
-    "sbatch -n 4 -t 168:00:00 -N 1 -p extended --job-name=%s --output=%s.out --error=%s.out --export=NSIMS=%s,NPERSON=%s,NITEM=%s,TIMEPOINTS=%s,TIMESD=%s,TRUECOEF=%s,TIMEPROC=%s,MISSING=%s,ITER=%s  compare_mods_slurm.sh",
-    paste0("is_",sim_row$iter),
-    paste0("is_",sim_row$iter,"_output"),
-    paste0("is_",sim_row$iter,"_error"),
+    paste0(
+      "sbatch -n 4 -t 168:00:00 -N 1 -p extended ",
+      "--job-name=%s --output=%s.out --error=%s.err ",
+      "--export=NSIMS=%s,NPERSON=%s,NITEM=%s,TIMEPOINTS=%s,TIMESD=%s,TRUECOEF=%s,",
+      "TIMEPROC=%s,MISSING=%s,DISCRIM_CORR=%s,INCLUDE_MISS_ITEMS=%s,FIT_DISCRIM_CORR=%s,ITER=%s ",
+      "compare_mods_slurm.sh"
+    ),
+    paste0("is_", sim_row$iter),
+    paste0("is_", sim_row$iter, "_output"),
+    paste0("is_", sim_row$iter, "_error"),
     sim_row$nsims,
     sim_row$n_persons,
     sim_row$n_items,
@@ -53,23 +61,17 @@ submit_slurm_job <- function(sim_row) {
     sim_row$true_coef,
     sim_row$time_process,
     as.integer(sim_row$missingness),
+    sim_row$discrim_corr,
+    as.integer(sim_row$include_miss_items),
+    as.integer(sim_row$fit_discrim_corr),
     sim_row$iter
   )
-  
+
   cat("Submitting job with command:\n", cmd, "\n\n")
-  # Execute the command. This call will block until the sbatch command returns.
   system(cmd)
 }
 
-# ------------------------------------------------------------------------------
-# Iterate over each row of the tibble and submit a Slurm job for that simulation.
-#
-# We use purrr::pwalk to apply the function to each row.
-# ------------------------------------------------------------------------------
 pwalk(simulations, function(...) {
-  # pwalk passes each row as individual arguments; we capture them in a list
-  sim_row <- list(...)
-  # Convert to a named list (if not already) to access by name in submit_slurm_job
-  sim_row <- as.list(sim_row)
+  sim_row <- as.list(list(...))
   submit_slurm_job(sim_row)
 })
