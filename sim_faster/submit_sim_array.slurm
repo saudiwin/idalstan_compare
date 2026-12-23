@@ -47,12 +47,12 @@ mkdir -p logs
 
 # 1. Load TAMU FASTER modules (verify latest with `module spider R_tamu`)
 module purge
-module load GCC/13.2.0
-module load R_tamu/4.4.1
+module load GCC/14.3.0 R/4.5.2
+export SCRATCH_ROOT="$SCRATCH"
+export R_LIBS_USER="${SCRATCH_ROOT}/R/library"
+export CMDSTAN_DIR="${SCRATCH_ROOT}/cmdstan-2.40.0"
 
 # 2. Scratch paths (never write large RDS/temp files to $HOME)
-export SCRATCH_ROOT="${SCRATCH:-/scratch/user/${USER}}"
-export R_LIBS_USER="${SCRATCH_ROOT}/R_libs"
 export PROJECT_DIR="${SLURM_SUBMIT_DIR}"
 export OUTDIR="${PROJECT_DIR}/data/sim_v2"
 export TMPDIR="${SCRATCH_ROOT}/tmp_sim_${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"
