@@ -11,7 +11,7 @@
 #
 # Usage:
 #   Rscript analyze_sims.R [sim_dir] [plots_dir] [out_data_dir] [grid_csv]
-#   (defaults: data/sim_v2  plots/sim_v2  data/sim_v2_summary  sim_grace/sim_grid.csv)
+#   (defaults: data/sim_v2  plots/sim_v2  data/sim_v2_summary  sim_faster/sim_grid.csv)
 # ------------------------------------------------------------------------------
 
 r_libs_user <- Sys.getenv("R_LIBS_USER", unset = "")
@@ -30,7 +30,7 @@ args <- commandArgs(trailingOnly = TRUE)
 sim_dir      <- if (length(args) >= 1 && nzchar(args[1])) args[1] else Sys.getenv("SIM_DIR", "data/sim_v2")
 plots_dir    <- if (length(args) >= 2 && nzchar(args[2])) args[2] else Sys.getenv("PLOTS_DIR", "plots/sim_v2")
 out_data_dir <- if (length(args) >= 3 && nzchar(args[3])) args[3] else Sys.getenv("OUT_DATA_DIR", "data/sim_v2_summary")
-grid_csv     <- if (length(args) >= 4 && nzchar(args[4])) args[4] else Sys.getenv("GRID_CSV", "sim_grace/sim_grid.csv")
+grid_csv     <- if (length(args) >= 4 && nzchar(args[4])) args[4] else Sys.getenv("GRID_CSV", "sim_faster/sim_grid.csv")
 
 dir.create(plots_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(out_data_dir, recursive = TRUE, showWarnings = FALSE)

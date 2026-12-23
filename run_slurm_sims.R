@@ -6,8 +6,8 @@
 # (including true discrim_corr in {0, 0.5, 0.8} when missingness == 1, plus
 # paired missingness-indicator models and idealstan discrim_corr = TRUE fits).
 #
-# Note: For Texas A&M HPRC Grace, prefer the SLURM job array workflow in
-# sim_grace/submit_sim_array.slurm (which reads sim_grace/sim_grid.csv directly).
+# Note: For Texas A&M HPRC FASTER, prefer the SLURM job array workflow in
+# sim_faster/submit_sim_array.slurm (which reads sim_faster/sim_grid.csv directly).
 # ------------------------------------------------------------------------------
 
 library(tibble)

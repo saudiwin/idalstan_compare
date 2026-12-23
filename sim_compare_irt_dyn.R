@@ -52,7 +52,7 @@
 #   CMDSTAN_PATH        ("" -> default cmdstanr::cmdstan_path())
 # ------------------------------------------------------------------------------
 
-# Ensure user R library (e.g. R_LIBS_USER on Grace or macOS) is searched first
+# Ensure user R library (e.g. R_LIBS_USER on FASTER or macOS) is searched first
 r_libs_user <- Sys.getenv("R_LIBS_USER", unset = "")
 if (nzchar(r_libs_user) && dir.exists(r_libs_user)) {
   .libPaths(unique(c(r_libs_user, .libPaths())))
