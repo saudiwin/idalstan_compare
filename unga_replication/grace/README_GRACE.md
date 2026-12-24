@@ -61,10 +61,10 @@ Also optionally uncomment `#SBATCH --account=YOUR_ACCOUNT_ID` and
 Option A (recommended if compute nodes lack internet):
 ```bash
 module purge
-module load GCC/13.2.0 R_tamu/4.4
+module load GCC/14.3.0 R/4.5.2
 export SCRATCH_ROOT="/scratch/user/${USER}"
-export R_LIBS_USER="${SCRATCH_ROOT}/R_libs"
-export CMDSTAN_DIR="${SCRATCH_ROOT}/.cmdstan"
+export R_LIBS_USER="${SCRATCH_ROOT}/R/library"
+export CMDSTAN_DIR="${SCRATCH_ROOT}/cmdstan-2.40.0"
 
 # Download R packages, CmdStan, idealstan 1.1 (GitHub), and compile on login/short job:
 # (For heavy C++ compilation, you can submit 00_setup_grace_env.slurm after packages download.)

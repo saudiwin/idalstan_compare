@@ -22,7 +22,7 @@
 
 #SBATCH --job-name=unga_gp
 #SBATCH --partition=xlong
-#SBATCH --time=14-00:00:00
+#SBATCH --time=48:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=48
