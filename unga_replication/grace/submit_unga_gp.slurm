@@ -21,7 +21,6 @@
 ## -----------------------------------------------------------------------------
 
 #SBATCH --job-name=unga_gp
-#SBATCH --partition=xlong
 #SBATCH --time=48:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -30,10 +29,6 @@
 #SBATCH --array=7-12
 #SBATCH --output=logs/unga_gp_%A_%a.out
 #SBATCH --error=logs/unga_gp_%A_%a.err
-## Optional: uncomment and set your TAMU HPRC allocation & email
-##SBATCH --account=YOUR_ACCOUNT_ID
-##SBATCH --mail-type=END,FAIL
-##SBATCH --mail-user=YOUR_NETID@tamu.edu
 
 set -euo pipefail
 mkdir -p logs
