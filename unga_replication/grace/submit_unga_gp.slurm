@@ -25,7 +25,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=48
-#SBATCH --mem=360G
+#SBATCH --mem=56G
 #SBATCH --array=7-12
 #SBATCH --output=logs/unga_gp_%A_%a.out
 #SBATCH --error=logs/unga_gp_%A_%a.err
