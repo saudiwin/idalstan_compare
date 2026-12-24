@@ -4,9 +4,9 @@ This directory contains setup, grid-generation, and SLURM job-array scripts for 
 
 ## What Is New in This Simulation
 
-1. **Missingness-indicator ("doubled") naive models (`INCLUDE_MISS_ITEMS=1`):** When `MISSING=1`, `MCMCpack`, `emIRT`, and `DW-NOMINATE` are fit **twice** on every simulated dataset in a paired comparison:
-   - Observed-only (naive MAR): `MCMCpack`, `emIRT`, `DW-NOMINATE`
-   - Augmented with missingness indicator items (`1` if absent, `0` if present; `+1/-1` in `emIRT::dynIRT`, sorted by time session): `MCMCpack_miss`, `emIRT_miss`, `DW-NOMINATE_miss`
+1. **Missingness-indicator ("doubled") naive models (`INCLUDE_MISS_ITEMS=1`):** When `MISSING=1`, `MCMCpack` and `emIRT` are fit **twice** on every simulated dataset in a paired comparison:
+   - Observed-only (naive MAR): `MCMCpack`, `emIRT`
+   - Augmented with missingness indicator items (`1` if absent, `0` if present; `+1/-1` in `emIRT::dynIRT`, sorted by time session): `MCMCpack_miss`, `emIRT_miss`
 2. **Correlated observed & missingness discriminations (`DISCRIM_CORR` & `FIT_DISCRIM_CORR=1`):**
    - `id_sim_gen()` varies true Gaussian-copula discrimination correlation across `0`, `0.5`, and `0.8` when `MISSING=1`.
    - All three `idealstan >= 1.1` estimation methods (`idealstan` HMC, `pathfinder`, `laplace`) are fit with **both** `discrim_corr = FALSE` and `discrim_corr = TRUE` (`idealstan_corr`, `pathfinder_corr`, `laplace_corr`).
@@ -42,7 +42,7 @@ rsync -avP sim_faster/ \
 
 Check the exact `R_tamu` module version available on FASTER (`module spider R_tamu`) and update the `module load` lines in `00_setup_faster_sim_env.slurm` and `submit_sim_array.slurm` if a newer version is preferred (currently `GCC/13.2.0` + `R_tamu/4.4.1`). Also check queue limits with `sinfo` and `maxconfig`.
 
-Then install packages, CmdStan, `idealstan >= 1.1`, `dwnominate`, and pre-compile both `irt_standard_map.stan` and `sim_gp.stan` **once** (note: FASTER login nodes cap interactive processes at 8 cores / 1 hour, so running with 4 cores on login for downloads and/or submitting `00_setup_faster_sim_env.slurm` for C++ compilation avoids timeouts):
+Then install packages, CmdStan, `idealstan >= 1.1`, and pre-compile both `irt_standard_map.stan` and `sim_gp.stan` **once** (note: FASTER login nodes cap interactive processes at 8 cores / 1 hour, so running with 4 cores on login for downloads and/or submitting `00_setup_faster_sim_env.slurm` for C++ compilation avoids timeouts):
 
 ```bash
 cd $SCRATCH/idalstan_compare
@@ -50,30 +50,32 @@ module purge
 module load GCC/14.3.0 R/4.5.2
 export SCRATCH_ROOT="$SCRATCH"
 export R_LIBS_USER="${SCRATCH_ROOT}/R/library"
-export CMDSTAN_DIR="${SCRATCH_ROOT}/cmdstan-2.40.0"
+export CMDSTAN_DIR="${SCRATCH_ROOT}/.cmdstan"
 
-# Download & compile (or run on login to download, then sbatch for compilation):
-SLURM_CPUS_PER_TASK=4 Rscript sim_faster/00_setup_faster_sim_env.R
+# Install/update idealstan (PR #49 non-centered copula fix) & recompile Stan models
+# (set IDEALSTAN_REF=master once PR #49 is merged):
+REINSTALL_IDEALSTAN=1 SLURM_CPUS_PER_TASK=4 Rscript sim_faster/00_setup_faster_sim_env.R
 # Alternative batch compile job:
 # sbatch sim_faster/00_setup_faster_sim_env.slurm
 ```
 
 ## Step 3: Verify Grid & Submit Array
 
-`sim_faster/sim_grid.csv` contains **256 tasks** (64 no-missingness + 192 missingness across `discrim_corr` in `{0, 0.5, 0.8}`), 20 replications per task (5,120 replications total). Each task requests **16 cores / 56 GB RAM** (`NWORKERS=4` x `CORES_PER_TASK=4`), so 4 tasks pack cleanly onto a single 64-core / 256 GB FASTER node.
+`sim_faster/sim_grid.csv` contains **48 tasks** in default `compact` mode (12 no-missingness + 36 missingness across `discrim_corr` in `{0, 0.5, 0.8}`, all 4 time processes `AR`/`GP`/`random`/`splines`, and 3 balanced `(n_items, time_points, time_sd)` profiles: `(100, 10, 0.25)`, `(300, 10, 0.25)`, and `(200, 20, 1.0)`), with 20 replications per task (960 replications total). Each task requests **16 cores / 56 GB RAM** (`NWORKERS=4` x `CORES_PER_TASK=4`), so 4 tasks pack cleanly onto a single 64-core / 256 GB FASTER node (12 nodes for all 48 tasks).
 
-To regenerate with multiple batches (e.g., 60 replications/condition = 768 tasks):
+To regenerate with a different grid size (`minimal` = 32 tasks, `compact` = 48 tasks, `full` = 256 tasks) or multiple batches:
 ```bash
-NBATCHES=3 NSIMS=20 Rscript sim_faster/01_generate_sim_grid.R
+GRID_MODE=minimal NSIMS=20 Rscript sim_faster/01_generate_sim_grid.R  # 32 tasks
+GRID_MODE=full    NSIMS=20 Rscript sim_faster/01_generate_sim_grid.R  # 256 tasks
 ```
 
 Test a single missingness task first, then submit the full array:
 ```bash
-# 1. Single-task smoke test on FASTER (iter=1: missingness=1, discrim_corr=0.0):
+# 1. Single-task smoke test on FASTER (iter=1: AR, J=100, T=10, missingness=1, discrim_corr=0.0):
 sbatch --array=1 sim_faster/submit_sim_array.slurm
 
-# 2. Submit full 256-task array (capped at 64 concurrent tasks = up to 16 nodes):
-sbatch --array=1-256%64 sim_faster/submit_sim_array.slurm
+# 2. Submit full 48-task array (up to 12 nodes):
+sbatch --array=1-48%48 sim_faster/submit_sim_array.slurm
 
 # Monitor & inspect efficiency:
 squeue -u $USER

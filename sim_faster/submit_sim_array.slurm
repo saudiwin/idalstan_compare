@@ -3,9 +3,10 @@
 ## submit_sim_array.slurm
 ## Texas A&M HPRC FASTER SLURM job array for sim_compare_irt_dyn.R.
 ##
-## Reads task row ${SLURM_ARRAY_TASK_ID} from sim_faster/sim_grid.csv (256 rows
-## by default: 64 no-missingness + 192 non-ignorable missingness across
-## discrim_corr in {0, 0.5, 0.8}, 20 replications per task).
+## Reads task row ${SLURM_ARRAY_TASK_ID} from sim_faster/sim_grid.csv (48 rows
+## by default in compact mode: 12 no-missingness + 36 non-ignorable missingness
+## across discrim_corr in {0, 0.5, 0.8}, all 4 time processes, and 3 balanced
+## (n_items, time_points, time_sd) profiles; 20 replications per task).
 ##
 ## Hardware layout on FASTER (64-core Intel Ice Lake nodes, 256G RAM):
 ##   - 16 cores & 56G RAM per array task (4 parallel sim workers x 4 Stan
@@ -22,8 +23,8 @@
 ##   # Smoke test 1 missingness+corr task first:
 ##   sbatch --array=1 sim_faster/submit_sim_array.slurm
 ##
-##   # Submit full array (max 64 concurrent tasks = up to 16 FASTER nodes):
-##   sbatch --array=1-256%64 sim_faster/submit_sim_array.slurm
+##   # Submit full 48-task array (up to 48 concurrent tasks = 12 FASTER nodes):
+##   sbatch --array=1-48%48 sim_faster/submit_sim_array.slurm
 ## -----------------------------------------------------------------------------
 
 #SBATCH --job-name=irt_sim
@@ -32,7 +33,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=56G
-#SBATCH --array=1-256%64
+#SBATCH --array=1-48%48
 #SBATCH --output=logs/irt_sim_%A_%a.out
 #SBATCH --error=logs/irt_sim_%A_%a.err
 ## FASTER auto-routes standard CPU jobs; uncomment if needed:

@@ -4,7 +4,7 @@
 #
 # One-time setup script for the dynamic IRT comparison simulation on Texas A&M
 # HPRC FASTER. Installs CmdStan, idealstan >= 1.1 (GitHub saudiwin/idealstan),
-# competitor IRT packages (MCMCpack, emIRT, dwnominate, wnominate, pscl, mice),
+# competitor IRT packages (MCMCpack, emIRT),
 # and analysis packages into $SCRATCH/R_libs, then pre-compiles BOTH
 # irt_standard_map.stan and sim_gp.stan ONCE so SLURM array jobs never collide
 # on Stan C++ compilation.
@@ -36,7 +36,7 @@ options(repos = c(
 cran_pkgs <- c(
   "remotes", "tidyverse", "posterior", "cmdstanr",
   "future", "future.apply", "MCMCpack", "emIRT",
-  "pscl", "wnominate", "mice", "pcaPP", "Hmisc", "ggthemes"
+  "pcaPP", "Hmisc", "ggthemes"
 )
 missing_pkgs <- cran_pkgs[!vapply(cran_pkgs, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_pkgs) > 0) {
@@ -44,14 +44,7 @@ if (length(missing_pkgs) > 0) {
   install.packages(missing_pkgs, lib = r_lib_dir, Ncpus = n_cores)
 }
 
-# 2. GitHub package: dwnominate (wmay/dwnominate)
-if (!requireNamespace("dwnominate", quietly = TRUE)) {
-  cat("Installing dwnominate from GitHub (wmay/dwnominate)...\n")
-  remotes::install_github("wmay/dwnominate", lib = r_lib_dir,
-                          dependencies = TRUE, upgrade = "never")
-}
-
-# 3. CmdStan under $SCRATCH/.cmdstan (never $HOME due to 10GB quota)
+# 2. CmdStan under $SCRATCH/.cmdstan (never $HOME due to 10GB quota)
 library(cmdstanr)
 existing_cs <- list.dirs(cmdstan_dir, recursive = FALSE, full.names = TRUE)
 existing_cs <- existing_cs[grepl("cmdstan-", basename(existing_cs))]
@@ -68,18 +61,30 @@ cs_path <- sort(existing_cs, decreasing = TRUE)[1]
 set_cmdstan_path(cs_path)
 cat("Active CmdStan path:", cmdstan_path(), "| version:", cmdstan_version(), "\n\n")
 
-# 4. Install idealstan >= 1.1 (includes discrim_corr = TRUE Gaussian copula)
-need_idealstan <- !requireNamespace("idealstan", quietly = TRUE) ||
-  packageVersion("idealstan") < "1.1"
+# 4. Install idealstan >= 1.1 with non-centered Gaussian copula (saudiwin/idealstan#49)
+#    Set IDEALSTAN_REF="master" once PR #49 is merged, or REINSTALL_IDEALSTAN=1 to force update.
+idealstan_ref <- Sys.getenv("IDEALSTAN_REF", unset = "fix/non-centered-discrim-corr")
+force_reinstall <- Sys.getenv("REINSTALL_IDEALSTAN", unset = "0") == "1"
+has_ncp <- FALSE
+if (requireNamespace("idealstan", quietly = TRUE)) {
+  sf_check <- system.file("stan_files", "irt_standard_map.stan", package = "idealstan")
+  has_ncp <- nzchar(sf_check) && file.exists(sf_check) &&
+    any(grepl("z_abs_raw", readLines(sf_check, warn = FALSE), fixed = TRUE))
+}
+need_idealstan <- force_reinstall || !requireNamespace("idealstan", quietly = TRUE) ||
+  packageVersion("idealstan") < "1.1" || !has_ncp
 if (need_idealstan) {
-  cat("Installing idealstan >= 1.1 from GitHub (saudiwin/idealstan)...\n")
-  remotes::install_github("saudiwin/idealstan", lib = r_lib_dir,
-                          dependencies = TRUE, upgrade = "never")
+  cat(sprintf("Installing idealstan from GitHub (saudiwin/idealstan@%s)...\n", idealstan_ref))
+  remotes::install_github("saudiwin/idealstan", ref = idealstan_ref, lib = r_lib_dir,
+                          dependencies = TRUE, upgrade = "never", force = TRUE)
 }
 
 library(idealstan)
 cat("Installed idealstan version:", as.character(packageVersion("idealstan")), "\n")
 stopifnot(packageVersion("idealstan") >= "1.1")
+sf_verify <- system.file("stan_files", "irt_standard_map.stan", package = "idealstan")
+stopifnot(any(grepl("z_abs_raw", readLines(sf_verify, warn = FALSE), fixed = TRUE)))
+cat("Verified non-centered Gaussian copula (z_abs_raw) in irt_standard_map.stan\n\n")
 
 # 5. Pre-compile BOTH irt_standard_map.stan (estimation) AND sim_gp.stan (GP DGP)
 #    so concurrent SLURM array tasks never race on C++ compilation.
@@ -98,8 +103,8 @@ for (stan_name in c("irt_standard_map.stan", "sim_gp.stan")) {
 }
 
 cat("\n=== Package verification ===\n")
-check_pkgs <- c("idealstan", "MCMCpack", "emIRT", "dwnominate", "wnominate",
-                "pscl", "mice", "cmdstanr", "posterior", "pcaPP", "tidyverse")
+check_pkgs <- c("idealstan", "MCMCpack", "emIRT",
+                "cmdstanr", "posterior", "pcaPP", "tidyverse")
 vers <- vapply(check_pkgs, function(p) as.character(packageVersion(p)), character(1))
 print(vers)
 cat("\n=== FASTER simulation environment setup complete! ===\n")
