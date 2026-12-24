@@ -175,16 +175,19 @@ has_dwnominate <- load_optional_pkg("dwnominate", "dwnominate") &&
   requireNamespace("pscl", quietly = TRUE) &&
   requireNamespace("wnominate", quietly = TRUE) &&
   requireNamespace("mice", quietly = TRUE)
-if (has_dwnominate) {
-  suppressPackageStartupMessages({
-    library(pscl)
-    library(wnominate)
-    library(mice)
-  })
-} else if ("dwnominate" %in% active_groups) {
+# Keep pscl/wnominate/mice off the search path (they are called with explicit
+# namespaces) so mice::filter/cbind/rbind cannot mask dplyr or base verbs.
+if (!has_dwnominate && ("dwnominate" %in% active_groups)) {
   warning("dwnominate/pscl/wnominate/mice not all installed; skipping 'dwnominate' models.")
 }
 has_idealstan <- ("idealstan" %in% active_groups)
+
+# Re-attach dplyr on top of the search path so MASS (pulled in by MCMCpack)
+# cannot mask dplyr::select() or dplyr::filter().
+if ("package:dplyr" %in% search()) {
+  detach("package:dplyr", unload = FALSE, character.only = TRUE)
+}
+suppressPackageStartupMessages(library(dplyr))
 
 # Parallelism
 slurm_cpus <- suppressWarnings(as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", unset = NA)))
@@ -311,7 +314,7 @@ attach_model_meta <- function(df, true_ideal, uses_miss_items, fits_discrim_corr
                               est_abs = NULL, true_abs = NULL,
                               rho_est = NA_real_, rho_lo = NA_real_, rho_hi = NA_real_,
                               true_rho = NA_real_) {
-  merged <- left_join(df, true_ideal %>% select(person_id, time_id, true_ideal_point),
+  merged <- left_join(df, true_ideal %>% dplyr::select(person_id, time_id, true_ideal_point),
                       by = c("person_id", "time_id"))
   ideal_sign <- 1
   if (!all(is.na(merged$ideal_point))) {
@@ -782,25 +785,37 @@ fit_dwnominate_model <- function(rc_list, polarity_idx, spline_degree,
                   model_name, length(rc_list), n_boot))
   t0 <- Sys.time()
 
-  dw_fit <- tryCatch({
+  # Run dwnominate in an isolated temp working directory so parallel workers
+  # never collide on Fortran scratch files if dwnominate writes to getwd().
+  run_dwnom_isolated <- function(...) {
+    dw_wd <- tempfile(pattern = paste0("dwnom_", Sys.getpid(), "_"))
+    dir.create(dw_wd, recursive = TRUE, showWarnings = FALSE)
+    old_wd <- setwd(dw_wd)
+    on.exit({
+      setwd(old_wd)
+      unlink(dw_wd, recursive = TRUE)
+    }, add = TRUE)
     out <- NULL
     invisible(capture.output(
-      out <- suppressMessages(
-        dwnominate::dwnominate(
-          rc_list,
-          dims     = 1,
-          minvotes = 10,
-          id       = "legis_id",
-          polarity = polarity_idx,
-          model    = spline_degree
-        )
-      )
+      out <- suppressMessages(dwnominate::dwnominate(...))
     ))
     out
-  }, error = function(e) {
-    message(sprintf("  %s FAILED: %s", model_name, conditionMessage(e)))
-    NULL
-  })
+  }
+
+  dw_fit <- tryCatch(
+    run_dwnom_isolated(
+      rc_list,
+      dims     = 1,
+      minvotes = 10,
+      id       = "legis_id",
+      polarity = polarity_idx,
+      model    = spline_degree
+    ),
+    error = function(e) {
+      message(sprintf("  %s FAILED: %s", model_name, conditionMessage(e)))
+      NULL
+    }
+  )
 
   if (is.null(dw_fit) || is.null(dw_fit$legislators)) {
     return(make_placeholder_df(person_time_grid, model_name, elapsed_secs(t0),
@@ -841,8 +856,8 @@ fit_dwnominate_model <- function(rc_list, polarity_idx, spline_degree,
     rc <- rc_list[[s]]
     n_leg <- nrow(rc$votes)
     n_vot <- ncol(rc$votes)
-    leg_s <- leg_all %>% filter(session == s)
-    rc_s  <- rc_all  %>% filter(session == s)
+    leg_s <- leg_all %>% dplyr::filter(session == s)
+    rc_s  <- rc_all  %>% dplyr::filter(session == s)
 
     # Align ideals to rc$votes rows
     leg_coord <- rep(0, n_leg)
@@ -903,28 +918,23 @@ fit_dwnominate_model <- function(rc_list, polarity_idx, spline_degree,
       rc
     })
 
-    boot_fit <- tryCatch({
-      bf <- NULL
-      invisible(capture.output(
-        bf <- suppressMessages(
-          dwnominate::dwnominate(
-            boot_rc_list,
-            dims     = 1,
-            minvotes = 10,
-            lop      = 0,
-            id       = "legis_id",
-            polarity = polarity_idx,
-            start    = dw_fit$start,
-            model    = spline_degree
-          )
-        )
-      ))
-      bf
-    }, error = function(e) NULL)
+    boot_fit <- tryCatch(
+      run_dwnom_isolated(
+        boot_rc_list,
+        dims     = 1,
+        minvotes = 10,
+        lop      = 0,
+        id       = "legis_id",
+        polarity = polarity_idx,
+        start    = dw_fit$start,
+        model    = spline_degree
+      ),
+      error = function(e) NULL
+    )
 
     if (is.null(boot_fit) || is.null(boot_fit$legislators)) return(NULL)
     boot_fit$legislators %>%
-      select(coord1D, ID, session) %>%
+      dplyr::select(coord1D, ID, session) %>%
       mutate(
         bootstrap = b,
         coord1D   = as.numeric(scale(coord1D))
@@ -944,7 +954,7 @@ fit_dwnominate_model <- function(rc_list, polarity_idx, spline_degree,
       )
   } else {
     dw_unc <- dw_fit$legislators %>%
-      select(coord1D, ID, session) %>%
+      dplyr::select(coord1D, ID, session) %>%
       mutate(
         ideal_point      = as.numeric(scale(coord1D)),
         ideal_point_low  = NA_real_,
@@ -1056,9 +1066,9 @@ simulate_task <- function(task_id) {
       time_id          = as.numeric(str_extract(time_col, "[0-9]+")),
       true_ideal_point = as.numeric(scale(true_ideal_point_raw))
     ) %>%
-    select(person_id, time_id, true_ideal_point, true_ideal_point_raw)
+    dplyr::select(person_id, time_id, true_ideal_point, true_ideal_point_raw)
 
-  person_time_grid <- true_ideal %>% select(person_id, time_id)
+  person_time_grid <- true_ideal %>% dplyr::select(person_id, time_id)
 
   covar   <- rnorm(n = nrow(true_ideal), mean = 1 + 0.5 * true_ideal$true_ideal_point)
   outcome <- rnorm(n = nrow(true_ideal),
@@ -1172,15 +1182,15 @@ simulate_task <- function(task_id) {
         time_period = as.numeric(cut(time_id, 2, labels = c(1, 2)))
       ) %>%
       group_by(time_period) %>%
-      filter(discrim %in% c(max(discrim), min(discrim))) %>%
+      dplyr::filter(discrim %in% c(max(discrim), min(discrim))) %>%
       ungroup() %>%
       mutate(
         shape = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "alpha"),
         scale = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "beta")
       )
 
-    high_ids <- arrange(item_time_ids, desc(discrim)) %>% slice(seq_len(num_ids))
-    low_ids  <- arrange(item_time_ids, discrim)       %>% slice(seq_len(num_ids))
+    high_ids <- arrange(item_time_ids, desc(discrim)) %>% dplyr::slice(seq_len(num_ids))
+    low_ids  <- arrange(item_time_ids, discrim)       %>% dplyr::slice(seq_len(num_ids))
 
     model_type_is <- if (missingness) 2L else 1L
     time_process_ideal <- case_match(
@@ -1438,12 +1448,36 @@ simulate_task <- function(task_id) {
 # ------------------------------------------------------------------------------
 dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
 
+run_task_logged <- function(task_id) {
+  tryCatch(
+    simulate_task(task_id),
+    error = function(e) {
+      call_txt <- paste(deparse(conditionCall(e)), collapse = " ")
+      message(sprintf("!!! TASK %d ERROR in %s: %s", task_id, call_txt, conditionMessage(e)))
+      stop(e)
+    }
+  )
+}
+
 if (num_workers > 1L) {
-  results_list <- mclapply(seq_len(n_sims), simulate_task, mc.cores = num_workers)
+  results_list <- mclapply(seq_len(n_sims), run_task_logged, mc.cores = num_workers)
 } else {
-  results_list <- lapply(seq_len(n_sims), simulate_task)
+  results_list <- lapply(seq_len(n_sims), run_task_logged)
+}
+
+is_err <- vapply(results_list, function(x) is.null(x) || inherits(x, "try-error"), logical(1))
+if (any(is_err)) {
+  err_idx <- which(is_err)
+  for (i in err_idx) {
+    msg <- if (inherits(results_list[[i]], "try-error")) as.character(results_list[[i]]) else "NULL result (worker crashed or OOM)"
+    message(sprintf("Worker error on task %d: %s", i, trimws(msg)))
+  }
+  if (all(is_err)) {
+    stop(sprintf("All %d simulation tasks failed; refusing to write corrupt RDS file.", n_sims))
+  }
 }
 
 out_file <- file.path(outdir, paste0(save_prefix, sim_iter, ".rds"))
 saveRDS(results_list, out_file)
-cat(sprintf("\nSaved %d simulation replications to %s\n", length(results_list), out_file))
+cat(sprintf("\nSaved %d / %d succeeded simulation replications to %s\n",
+            sum(!is_err), length(results_list), out_file))
