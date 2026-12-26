@@ -36,8 +36,18 @@ if (length(summary_files) == 0) {
 }
 
 cat(sprintf("Found %d model summaries in %s\n", length(summary_files), results_dir))
-fits <- map(summary_files, readRDS)
-names(fits) <- map_chr(fits, "run_tag")
+fits_all <- map(summary_files, readRDS)
+names(fits_all) <- map_chr(fits_all, "run_tag")
+
+# Optionally restrict plots to GP models excluding all_abs / all_abs + corr
+gp_main_only <- tolower(Sys.getenv("PLOT_GP_MAIN_ONLY", "1")) %in% c("1", "true", "yes")
+fits <- if (gp_main_only) {
+  keep_idx <- map_lgl(fits_all, ~ .x$settings$time_proc == "GP" && .x$settings$spec != "all_abs")
+  cat(sprintf("Filtering figures to %d GP models (excluding RW and all_abs specifications)\n", sum(keep_idx)))
+  fits_all[keep_idx]
+} else {
+  fits_all
+}
 
 # Clean display labels
 make_label <- function(s) {
@@ -58,7 +68,7 @@ make_label <- function(s) {
 # ------------------------------------------------------------------------------
 # 1. Master benchmark table
 # ------------------------------------------------------------------------------
-master_tbl <- map_dfr(fits, function(f) {
+master_tbl <- map_dfr(fits_all, function(f) {
   s <- f$settings
   vm <- f$voeten_metrics
   rho <- f$discrim_rho
@@ -163,7 +173,7 @@ if (nrow(scatter_df) > 0) {
     theme_minimal(base_size = 10)
 
   ggsave(file.path(plots_dir, "fig2_voeten_scatter.png"),
-         p2, width = 10, height = 3.5 * ceiling(n_distinct(scatter_df$label) / 2), dpi = 200)
+         p2, width = 10, height = 3.8 * ceiling(n_distinct(scatter_df$label) / 2), dpi = 200)
 }
 
 # ------------------------------------------------------------------------------

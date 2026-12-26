@@ -1,0 +1,150 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=0.95in]{geometry}
+\usepackage{mathptmx}
+\usepackage[scaled=0.92]{helvet}
+\usepackage{courier}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{setspace}
+\usepackage{titlesec}
+\usepackage{hyperref}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=black,
+  urlcolor=black,
+  citecolor=black
+}
+
+\setstretch{1.12}
+\setlength{\parskip}{3.5pt}
+\setlength{\parindent}{0pt}
+
+% Roman numeral section headings matching HPRC sample format
+\renewcommand{\thesection}{\Roman{section}.}
+\titleformat{\section}{\normalfont\bfseries\normalsize}{\makebox[0.45in][l]{\thesection}}{0pt}{}
+\titlespacing*{\section}{0pt}{9pt}{3pt}
+
+\setlist[itemize]{leftmargin=0.4in, itemsep=2.5pt, topsep=2.5pt, parsep=0pt}
+
+\begin{document}
+
+\begin{center}
+  {\large\bfseries Testing Latent Variable Models with Monte Carlo Simulations}\\[4pt]
+  {\normalsize Texas A\&M HPRC FASTER Allocation Request}
+\end{center}
+\vspace{2pt}
+
+\section{Problem Statement}
+
+I am working on testing latent variable models from the R package idealstan that I develop and is currently an R\&R at the journal British Journal of Political Science.
+As part of the R\&R, I need to redo a set of simulations that test the model's performance under a range of different criteria, including:
+
+\begin{itemize}
+  \item \emph{Dynamic ideal point recovery across temporal processes:} Systematically compare \texttt{idealstan} (Hamiltonian Monte Carlo, Pathfinder, and Laplace approximations) against existing dynamic binary IRT estimators (\texttt{MCMCpack}, \texttt{emIRT}, and \texttt{DW-NOMINATE}) across Random Walk, first-order autoregressive (AR(1)), Gaussian Process, and B-Spline latent trajectories.
+  \item \emph{Non-ignorable missingness and missingness-indicator (``doubled-data'') augmentation:} Test whether augmenting off-the-shelf binary IRT software (\texttt{MCMCpack}, \texttt{emIRT}, \texttt{DW-NOMINATE}) with an explicit binary missingness indicator item per roll call ($1$ if absent, $0$ if present) closes the performance gap relative to \texttt{idealstan}'s two-stage hurdle missing-data model in dynamic panels.
+  \item \emph{Correlated observed and missingness item discriminations:} Evaluate \texttt{idealstan} 1.1's newly introduced bivariate Gaussian-copula hierarchical prior linking each item's observed-vote discrimination ($\gamma_j$) and missingness discrimination ($\nu_j$) under zero ($\rho = 0$), moderate ($\rho = 0.5$), and strong ($\rho = 0.8$) cross-equation correlation---a capability unique to \texttt{idealstan} that naive and doubled-data models cannot estimate.
+  \item \emph{Downstream econometric inference and uncertainty calibration:} Assess how measurement error from each latent-variable estimator propagates into second-stage interactive regressions via Type S (wrong-sign) error rates, Type M (magnitude exaggeration) ratios, statistical power, and 95\% credible/confidence interval coverage.
+  \item \emph{Full HMC versus approximate Bayesian inference under copula geometry:} Quantify wall-clock scaling, posterior accuracy, and mode-convergence or optimization failure rates of variational (Pathfinder) and Laplace approximations relative to full Hamiltonian Monte Carlo (HMC) sampling when estimating correlated item discriminations.
+\end{itemize}
+
+\section{Background}
+
+Dynamic ideal point models are among the most widely used measurement tools in political science and quantitative social science, underpinning canonical datasets such as DW-NOMINATE scores for the U.S.\ Congress, Martin--Quinn scores for the U.S.\ Supreme Court (\texttt{MCMCpack}), dynamic UN General Assembly alignment indices, and cross-national indices of democracy and human rights. Despite their influence, applied researchers routinely confront two interacting methodological problems: (1) noisy, sparse panels whose latent trajectories may evolve smoothly, abruptly, or with mean reversion rather than following a simple random walk; and (2) non-ignorable missing data, such as legislators strategically abstaining on divisive votes or survey respondents skipping sensitive items.
+
+Recent methodological analysis establishes an important baseline equivalence: when an item's observed-vote discrimination ($\gamma_j$) and missingness discrimination ($\nu_j$) are assumed independent ($\rho = 0$), a two-stage hurdle IRT likelihood separates into a Bernoulli missingness term plus an observed-outcome term, and can be mimicked in standard binary IRT software by ``doubling'' the response matrix with binary missingness indicators. In empirical legislative and international-organization voting data, however, items that strongly divide actors on observed votes frequently also divide actors on strategic abstention ($\rho \neq 0$). By coupling $(\gamma_j, \nu_j)$ across equations through a bivariate Gaussian copula with an estimated correlation parameter $\rho$, \texttt{idealstan} 1.1 borrows statistical strength across observed and missingness stages, improving both item discrimination and latent ideal-point estimation even relative to doubled-data competitors.
+
+Evaluating these claims across realistic dynamic panels requires extensive Monte Carlo experimentation. A prior baseline version of this study (5,760 draws across 288 conditions, without doubled-data competitors or correlated discriminations) was run on an external HPC cluster (Ookami A64FX), where individual 400-item replications required up to 5--7 hours each on 4 cores due to $O(J^2)$ data-augmentation Gibbs sampling in \texttt{MCMCpack} and 200-replicate parametric bootstraps in \texttt{emIRT} and \texttt{DW-NOMINATE}. Redoing the study with paired observed-only and doubled-item competitors (expanding item counts up to 800 items per draw) alongside uncorrelated and Gaussian-copula \texttt{idealstan} fits roughly triples per-replication compute under missingness. Texas A\&M HPRC's \textbf{FASTER} cluster---with 64-core Intel Ice Lake compute nodes, 256\,GB RAM per node, high-throughput Slurm job arrays, and Lustre \texttt{\$SCRATCH} storage---is crucial to completing this study efficiently and reproducibly.
+
+\section{Methodology}
+
+All simulations are orchestrated through a unified, self-contained R workflow (\texttt{sim\_compare\_irt\_dyn.R}) driven by a reproducible factorial parameter grid (\texttt{sim\_faster/sim\_grid.csv}) and Slurm job arrays (\texttt{sim\_faster/submit\_sim\_array.slurm}). Within each missingness replication, up to 12 paired estimators are fit to the exact same simulated dataset generated via \texttt{idealstan::id\_sim\_gen()} ($N = 60$ persons, $J \in \{100, 200, 300, 400\}$ items, $T \in \{10, 20\}$ time points, temporal innovation $\sigma_t \in \{0.25, 1.0\}$, four temporal processes, and true discrimination correlation $\rho \in \{0, 0.5, 0.8\}$):
+
+\begin{itemize}
+  \item \emph{\texttt{idealstan} ($\ge 1.1$) with CmdStan / Stan HMC (\texttt{reduce\_sum}):} Compiled C++ models built under \texttt{GCC/13.2.0} with Intel TBB within-chain parallelization across persons (4 threads per chain). Each dataset is estimated with full HMC MCMC (1,000 post-warmup draws, 500 warmup), Pathfinder variational approximation, and Laplace approximation. Under missingness, all three methods are fit with both independent item priors (\texttt{discrim\_corr = FALSE}) and the bivariate Gaussian-copula prior (\texttt{discrim\_corr = TRUE}, $\text{Beta}(2,2)$ prior on $(\rho+1)/2$, marginal GenBeta initialization). Both \texttt{irt\_standard\_map.stan} and \texttt{sim\_gp.stan} are pre-compiled once in \texttt{\$SCRATCH} prior to array execution to prevent concurrent C++ compilation collisions.
+  \item \emph{\texttt{MCMCpack} (\texttt{MCMCdynamicIRT1d}):} C++ data-augmentation Gibbs sampler (20,000 burn-in, 40,000 sampling iterations, thinning 20, storing item discriminations). Under missingness, the estimator is fit twice: once on observed votes only (\texttt{MCMCpack}) and once on a session-sorted doubled matrix appending non-constant missingness indicators (\texttt{MCMCpack\_miss}, up to $\approx 800$ items).
+  \item \emph{\texttt{emIRT} (\texttt{dynIRT}) with parametric bootstrap:} C++ variational EM estimator paired with $B = 200$ parametric bootstrap refits that preserve observed and simulated missingness masks to obtain 95\% confidence intervals. Fit both observed-only (\texttt{emIRT}) and on session-sorted doubled data (\texttt{emIRT\_miss}).
+  \item \emph{\texttt{dwnominate} / \texttt{wnominate} (FORTRAN backend) with parametric bootstrap:} Dynamic spatial utility estimator paired with $B = 200$ parametric bootstrap replications per draw, fit both observed-only (\texttt{DW-NOMINATE}) and with per-session missingness indicators (\texttt{DW-NOMINATE\_miss}).
+  \item \emph{Hybrid Slurm + Multi-Worker Parallelization on FASTER:} Each Slurm array task requests 16 CPU cores and 56\,GB RAM on FASTER's 64-core / 256\,GB Intel Ice Lake nodes, running 4 concurrent simulation workers via \texttt{parallel::mclapply} with 4 threads per worker (\texttt{OMP\_NUM\_THREADS=1}, \texttt{OPENBLAS\_NUM\_THREADS=1}). Four tasks pack cleanly onto a single FASTER node (64 cores, 224\,GB RAM). Tasks use deterministic per-(\texttt{iter}, \texttt{sim}) RNG seeds and idempotent checkpointing to \texttt{\$SCRATCH}.
+\end{itemize}
+
+For executing the full factorial simulation suite, precision replication batches, and sensitivity extensions on FASTER, we estimate a total allocation requirement of approximately 1 million SUs (4 potential runs of the pipeline at 250,000 SUs to fix any bugs/adjust as necessary). The following sections detail our research schedule and per-task SU justification.
+
+\section{Research Plan}
+
+The simulations will be run as batch arrays over each condition, and then the results will be downloaded
+and analyzed offline.
+
+\section{Requirements Analysis}
+
+On Texas A\&M HPRC FASTER standard CPU nodes (64-core Intel Ice Lake, 256\,GB RAM), 1 Service Unit (SU) equals 1 core-hour. Our SU estimates are grounded in empirical per-model runtimes measured from our prior baseline simulation (Ookami A64FX, 4 cores per replication) together with local \texttt{idealstan} 1.1 and \texttt{emIRT} verification benchmarks:
+
+\begin{itemize}
+  \item \emph{Empirical baseline and scaling:} On A64FX, single complete-data replications (6 models) averaged 21\,min ($J=100$), 62\,min ($J=200$), 108\,min ($J=300$), and 342\,min ($J=400$), for an overall mean of 133\,min (2.2\,hr) on 4 cores. Accounting conservatively for a $\approx 2\times$ scalar/vector speedup on FASTER's Intel Ice Lake cores yields $\approx 1.1$\,hr per complete-data replication on 4 cores. Running 20 replications per array task across 4 parallel workers (5 sequential waves $\times 1.1$\,hr $= 5.5$\,wall-hr $\times 16$\,cores) requires an average of \textbf{90 SUs per complete-data task} (ranging from $\approx 16$\,SUs at $J=100$ to $\approx 212$\,SUs at $J=400$).
+  \item \emph{Missingness and doubled-data workload:} Under \texttt{missingness = 1}, each replication estimates 12 models, including \texttt{idealstan} HMC with and without \texttt{discrim\_corr = TRUE} ($\approx 25$\,min combined on Ice Lake), doubled-item \texttt{MCMCpack\_miss} ($O(J^2)$ Gibbs sampling on up to $\approx 760$ items, averaging $\approx 90$\,min across $J=100$--$400$), and doubled-item \texttt{DW-NOMINATE\_miss} and \texttt{emIRT\_miss} bootstraps ($\approx 35$\,min combined). Averaged across $J \in \{100, 200, 300, 400\}$, each missingness replication takes $\approx 2.5$\,hr on 4 cores (0.75\,hr at $J=100$ to 5.0\,hr at $J=400$). Across 20 replications on 16 cores (5 waves $\times 2.5$\,hr $= 12.5$\,wall-hr $\times 16$\,cores), this corresponds to an average of \textbf{200 SUs per missingness task} (60\,SUs at $J=100$ to 400\,SUs at $J=400$, well within our 4-day Slurm walltime ceiling).
+\end{itemize}
+
+\vspace{2pt}
+\textbf{Per-Workstream SU Breakdown:}
+
+\begin{itemize}
+  \item \emph{Pilot Benchmarking, Stan Compilation, and Environment Validation}
+    \begin{itemize}[itemsep=1.5pt, topsep=1.5pt]
+      \item Code: \texttt{idealstan} 1.1 (CmdStan/C++), \texttt{MCMCpack}, \texttt{emIRT}, \texttt{dwnominate}
+      \item Cluster \& allocation per task: FASTER (16 cores, 56\,GB RAM)
+      \item Mean SUs per task: 156;\quad Estimated tasks: 20;\quad \textbf{Subtotal: 3,120 SU}
+    \end{itemize}
+  \item \emph{Baseline Complete-Data Dynamic IRT Comparison (\texttt{missingness = 0}; 6 models/rep)}
+    \begin{itemize}[itemsep=1.5pt, topsep=1.5pt]
+      \item Code: \texttt{idealstan} (HMC, Pathfinder, Laplace), \texttt{MCMCpack}, \texttt{emIRT}, \texttt{dwnominate}
+      \item Design: 64 factorial conditions $\times$ 3 batches (20 reps/task = 3,840 replications)
+      \item Mean SUs per task: 90;\quad Estimated tasks: 192;\quad \textbf{Subtotal: 17,280 SU}
+    \end{itemize}
+  \item \emph{Non-Ignorable Missingness: Uncorrelated ($\rho = 0$) Doubled-Data vs.\ Hurdle IRT (12 models/rep)}
+    \begin{itemize}[itemsep=1.5pt, topsep=1.5pt]
+      \item Code: \texttt{idealstan} 1.1 (6 variants), \texttt{MCMCpack}, \texttt{emIRT}, \texttt{dwnominate} (observed \& doubled)
+      \item Design: 64 factorial conditions $\times$ 3 batches (20 reps/task = 3,840 replications)
+      \item Mean SUs per task: 200;\quad Estimated tasks: 192;\quad \textbf{Subtotal: 38,400 SU}
+    \end{itemize}
+  \item \emph{Non-Ignorable Missingness: Correlated Discriminations ($\rho \in \{0.5, 0.8\}$) Gaussian Copula Study (12 models/rep)}
+    \begin{itemize}[itemsep=1.5pt, topsep=1.5pt]
+      \item Code: \texttt{idealstan} 1.1 (6 variants), \texttt{MCMCpack}, \texttt{emIRT}, \texttt{dwnominate} (observed \& doubled)
+      \item Design: 128 factorial conditions $\times$ 3 batches (20 reps/task = 7,680 replications)
+      \item Mean SUs per task: 200;\quad Estimated tasks: 384;\quad \textbf{Subtotal: 76,800 SU}
+    \end{itemize}
+  \item \emph{Sensitivity and Robustness Extensions ($\rho = -0.8$, varied absence rates/priors, reviewer checks)}
+    \begin{itemize}[itemsep=1.5pt, topsep=1.5pt]
+      \item Code: \texttt{idealstan} 1.1 (6 variants), \texttt{MCMCpack}, \texttt{emIRT}, \texttt{dwnominate} (observed \& doubled)
+      \item Design: 72 tasks (20 reps/task = 1,440 replications)
+      \item Mean SUs per task: 200;\quad Estimated tasks: 72;\quad \textbf{Subtotal: 14,400 SU}
+    \end{itemize}
+\end{itemize}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Workstream} & \textbf{Tasks} & \textbf{Reps} & \textbf{SUs / Task} & \textbf{Total SUs} \\
+\midrule
+Pilot benchmarking, compilation \& validation        &  20 &    --- & 156 &   3,120 \\
+Complete-data baseline (\texttt{missingness = 0})    & 192 &  3,840 &  90 &  17,280 \\
+Missingness, uncorrelated ($\rho = 0$)               & 192 &  3,840 & 200 &  38,400 \\
+Missingness, correlated ($\rho \in \{0.5, 0.8\}$)    & 384 &  7,680 & 200 &  76,800 \\
+Sensitivity analyses \& reviewer robustness checks   &  72 &  1,440 & 200 &  14,400 \\
+\midrule
+\textbf{Total For One Pipeline Run}                   & \textbf{860} & \textbf{16,800} & --- & \textbf{150,000} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Memory and Storage Requirements:} Each 16-core array task requests 56\,GB RAM ($\approx 3.5$\,GB/core), allowing four concurrent tasks to pack onto a single 64-core / 256\,GB FASTER node without memory contention. All software libraries (\texttt{\$SCRATCH/R\_libs}, CmdStan, and pre-compiled Stan executables, $\approx 15$\,GB) and serialized simulation outputs ($\approx 860$ compressed \texttt{.rds} files totaling $\approx 10$\,GB) will reside entirely in \texttt{\$SCRATCH}, well within the standard 1\,TB scratch quota, leaving \texttt{\$HOME} untouched.
+
+\vspace{4pt}
+\textbf{Total requested allocation on FASTER is therefore: \underline{1,000,000 SU} for four potential pipeline runs.}
+
+\end{document}

@@ -4,8 +4,8 @@
 #
 # Aggregates and plots results from sim_compare_irt_dyn.R, comparing:
 #   - idealstan >= 1.1 (HMC, Pathfinder, Laplace) with discrim_corr = FALSE & TRUE
-#   - MCMCpack, emIRT, DW-NOMINATE (observed-only MAR)
-#   - MCMCpack_miss, emIRT_miss, DW-NOMINATE_miss (augmented with missingness
+#   - MCMCpack, emIRT (observed-only MAR)
+#   - MCMCpack_miss, emIRT_miss (augmented with missingness
 #     indicator items: 1 = absent, 0 = present)
 # across missingness regimes and true discrimination correlations (0, 0.5, 0.8).
 #
@@ -113,7 +113,10 @@ read_sim_file <- function(filename) {
   df
 }
 
-sim_draws <- lapply(all_sims, read_sim_file) %>% bind_rows() %>% ungroup()
+sim_draws <- lapply(all_sims, read_sim_file) %>%
+  bind_rows() %>%
+  ungroup() %>%
+  dplyr::filter(!(model %in% c("DW-NOMINATE", "DW-NOMINATE_miss")))
 cat(sprintf("Loaded %s person-time-model rows across %d unique (iter, sim) draws.\n",
             format(nrow(sim_draws), big.mark = ","),
             n_distinct(paste(sim_draws$iter, sim_draws$sim))))
@@ -126,8 +129,7 @@ model_levels <- c(
   "pathfinder_corr", "pathfinder",
   "laplace_corr", "laplace",
   "MCMCpack_miss", "MCMCpack",
-  "emIRT_miss", "emIRT",
-  "DW-NOMINATE_miss", "DW-NOMINATE"
+  "emIRT_miss", "emIRT"
 )
 
 model_labels <- c(
@@ -140,9 +142,7 @@ model_labels <- c(
   MCMCpack_miss      = "MCMCpack (+ miss ind.)",
   MCMCpack           = "MCMCpack",
   emIRT_miss         = "emIRT (+ miss ind.)",
-  emIRT              = "emIRT",
-  `DW-NOMINATE_miss` = "DW-NOMINATE (+ miss ind.)",
-  `DW-NOMINATE`      = "DW-NOMINATE"
+  emIRT              = "emIRT"
 )
 
 rse <- function(a, b) sqrt((a - b)^2)
@@ -604,12 +604,12 @@ p_time <- rep_summary %>%
   labs(
     y = "Average Minutes per Replication",
     x = NULL,
-    caption = str_wrap("Mean wall-clock minutes per replication, including parametric bootstrap for emIRT and DW-NOMINATE.", 85)
+    caption = str_wrap("Mean wall-clock minutes per replication, including parametric bootstrap for emIRT.", 85)
   ) +
   base_theme()
 save_plot(p_time, "time_elapsed")
 
-# Plot 13: Fit failure rate (especially informative for Laplace/Pathfinder with discrim_corr=TRUE & DW-NOMINATE)
+# Plot 13: Fit failure rate (informative for Laplace/Pathfinder with discrim_corr=TRUE)
 p_fail <- cond_summary %>%
   ggplot(aes(y = failure_rate, x = reorder(model_label, failure_rate),
              fill = miss_corr_label)) +

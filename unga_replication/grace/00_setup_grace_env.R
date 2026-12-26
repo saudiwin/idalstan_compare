@@ -32,7 +32,8 @@ options(repos = c(
 
 # 1. Core packages
 needed <- c("remotes", "dplyr", "tidyr", "readr", "stringr", "lubridate",
-            "posterior", "future", "future.apply", "cmdstanr")
+            "ggplot2", "posterior", "future", "future.apply", "cmdstanr",
+            "Rcpp", "loo")
 missing_pkgs <- needed[!vapply(needed, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_pkgs) > 0) {
   cat("Installing missing R packages:", paste(missing_pkgs, collapse = ", "), "\n")

@@ -9,10 +9,9 @@
 #                                only when missingness == TRUE & FIT_DISCRIM_CORR == 1)
 #   - MCMCpack::MCMCdynamicIRT1d
 #   - emIRT::dynIRT
-#   - dwnominate::dwnominate
 #
 # When missingness == TRUE and INCLUDE_MISS_ITEMS == 1, the non-idealstan models
-# (MCMCpack, emIRT, DW-NOMINATE) are fit TWICE on every simulated dataset in a
+# (MCMCpack, emIRT) are fit TWICE on every simulated dataset in a
 # paired design:
 #   1. Observed-only (naive MAR): absences coded as NA / 0 (missing).
 #   2. Augmented with missingness indicator items ("*_miss"): for every item j
@@ -35,7 +34,7 @@
 #   FIT_DISCRIM_CORR    (1; fit *_corr discrim_corr=TRUE idealstan variants)
 #   DISCRIM_CORR_ETA    (2; Beta(eta, eta) prior on (discrim_rho + 1)/2)
 #   RUN_MODELS          ("all"; or comma-separated subset of
-#                        "mcmcpack,idealstan,emirt,dwnominate")
+#                        "mcmcpack,idealstan,emirt")
 #   ITER                (1; simulation grid row / job ID)
 #   SEED                (20261222; base RNG seed, offset by ITER & task_id)
 #   OUTDIR              ("data/sim_v2"; output directory for RDS files)
@@ -48,7 +47,7 @@
 #   MCMC_BURNIN         (20000; MCMCdynamicIRT1d burnin)
 #   MCMC_ITER           (40000; MCMCdynamicIRT1d sampling iterations)
 #   MCMC_THIN           (20; MCMCdynamicIRT1d thinning)
-#   N_BOOT              (200; parametric bootstrap reps for emIRT & DW-NOMINATE)
+#   N_BOOT              (200; parametric bootstrap reps for emIRT)
 #   CMDSTAN_PATH        ("" -> default cmdstanr::cmdstan_path())
 # ------------------------------------------------------------------------------
 
@@ -147,7 +146,7 @@ if ((fit_discrim_corr || true_discrim_corr != 0) && pkg_ver < "1.1") {
 }
 
 # Parse active model groups
-all_groups <- c("mcmcpack", "idealstan", "emirt", "dwnominate")
+all_groups <- c("mcmcpack", "idealstan", "emirt")
 if (run_models_str == "all") {
   active_groups <- all_groups
 } else {
@@ -169,17 +168,8 @@ load_optional_pkg <- function(pkg, group_name) {
   TRUE
 }
 
-has_mcmcpack   <- load_optional_pkg("MCMCpack", "mcmcpack")
-has_emirt      <- load_optional_pkg("emIRT", "emirt")
-has_dwnominate <- load_optional_pkg("dwnominate", "dwnominate") &&
-  requireNamespace("pscl", quietly = TRUE) &&
-  requireNamespace("wnominate", quietly = TRUE) &&
-  requireNamespace("mice", quietly = TRUE)
-# Keep pscl/wnominate/mice off the search path (they are called with explicit
-# namespaces) so mice::filter/cbind/rbind cannot mask dplyr or base verbs.
-if (!has_dwnominate && ("dwnominate" %in% active_groups)) {
-  warning("dwnominate/pscl/wnominate/mice not all installed; skipping 'dwnominate' models.")
-}
+has_mcmcpack  <- load_optional_pkg("MCMCpack", "mcmcpack")
+has_emirt     <- load_optional_pkg("emIRT", "emirt")
 has_idealstan <- ("idealstan" %in% active_groups)
 
 # Re-attach dplyr on top of the search path so MASS (pulled in by MCMCpack)
@@ -204,8 +194,8 @@ cat(sprintf("  TIMEPROC = %s | TIMESD = %g | TRUECOEF = %g\n",
             time_process, time_sd_input, true_coef))
 cat(sprintf("  MISSING = %s | DISCRIM_CORR = %g | INCLUDE_MISS_ITEMS = %s | FIT_DISCRIM_CORR = %s\n",
             missingness, true_discrim_corr, include_miss_items, fit_discrim_corr))
-cat(sprintf("  Active groups: idealstan=%s, emIRT=%s, MCMCpack=%s, DW-NOMINATE=%s\n",
-            has_idealstan, has_emirt, has_mcmcpack, has_dwnominate))
+cat(sprintf("  Active groups: idealstan=%s, emIRT=%s, MCMCpack=%s\n",
+            has_idealstan, has_emirt, has_mcmcpack))
 cat(sprintf("  idealstan = %s | CmdStan = %s | cores = %d (workers=%d x cores_per_task=%d)\n",
             as.character(pkg_ver), as.character(cmdstanr::cmdstan_version()),
             total_cores, num_workers, cores_per_task))
@@ -213,34 +203,45 @@ cat(sprintf("  OUTDIR = %s | SEED = %d\n", outdir, base_seed))
 cat("==============================================================================\n")
 
 # ------------------------------------------------------------------------------
-# 2. Patch idealstan:::.init_stan for discrim_corr = TRUE
+# 2. Verify non-centered Gaussian copula support in idealstan
 # ------------------------------------------------------------------------------
-# Default .init_stan initializes sigma_reg_free and sigma_abs_free at the exact
-# midpoint (0 -> normal score z = 0), where gaussian_copula_lpdf can exhibit a
-# flat/singular gradient for L-BFGS in Pathfinder/Laplace. Initializing unpinned
-# discriminations from their marginal GenBeta prior (clamped to [0.05, 0.95]
-# quantiles) while keeping pinned items at their exact prior means avoids this
-# singularity while preserving identical priors.
+# saudiwin/idealstan#49 replaces the centered Gaussian copula with a non-centered
+# parameterization (sigma_abs_uncorr + z_abs_raw) and native interior inits in
+# .init_stan(), eliminating L-BFGS funnel crashes in Laplace/Pathfinder.
 if (has_idealstan && pkg_ver >= "1.1") {
-  orig_init_stan <- get(".init_stan", envir = asNamespace("idealstan"))
-  patched_init_stan <- function(chain_id = NULL, this_data = NULL) {
-    out <- orig_init_stan(chain_id = chain_id, this_data = this_data)
-    if (isTRUE(this_data$pos_discrim == 0) && isTRUE(this_data$num_corr > 0)) {
-      J <- this_data$num_bills
-      u_reg <- pmin(pmax(stats::rbeta(J, this_data$discrim_reg_scale, this_data$discrim_reg_shape), 0.05), 0.95)
-      u_abs <- pmin(pmax(stats::rbeta(J, this_data$discrim_abs_scale, this_data$discrim_abs_shape), 0.05), 0.95)
-      out$sigma_reg_free <- this_data$discrim_reg_lb + u_reg * this_data$discrim_reg_upb
-      out$sigma_abs_free <- this_data$discrim_miss_lb + u_abs * this_data$discrim_miss_upb
-      out$discrim_rho <- array(0.0, dim = 1L)
-      if (isTRUE(this_data$const_type == 2)) {
-        orig_out <- orig_init_stan(chain_id = chain_id, this_data = this_data)
-        pin_idx <- c(this_data$restrict_high, this_data$restrict_low)
-        out$sigma_reg_free[pin_idx] <- orig_out$sigma_reg_free[pin_idx]
+  stan_map_file <- system.file("stan_files", "irt_standard_map.stan", package = "idealstan")
+  has_ncp_copula <- nzchar(stan_map_file) && file.exists(stan_map_file) &&
+    any(grepl("z_abs_raw", readLines(stan_map_file, warn = FALSE), fixed = TRUE))
+  if (has_ncp_copula) {
+    cat("  idealstan copula: non-centered (z_abs_raw detected)\n")
+  } else if (fit_discrim_corr) {
+    warning(
+      "Installed idealstan uses the legacy centered Gaussian copula; laplace_corr and ",
+      "pathfinder_corr may fail or collapse. Reinstall idealstan from ",
+      "saudiwin/idealstan (PR #49: fix/non-centered-discrim-corr) and recompile ",
+      "irt_standard_map.stan.",
+      call. = FALSE
+    )
+    orig_init_stan <- get(".init_stan", envir = asNamespace("idealstan"))
+    patched_init_stan <- function(chain_id = NULL, this_data = NULL) {
+      out <- orig_init_stan(chain_id = chain_id, this_data = this_data)
+      if (isTRUE(this_data$pos_discrim == 0) && isTRUE(this_data$num_corr > 0)) {
+        J <- this_data$num_bills
+        u_reg <- pmin(pmax(stats::rbeta(J, this_data$discrim_reg_scale, this_data$discrim_reg_shape), 0.05), 0.95)
+        u_abs <- pmin(pmax(stats::rbeta(J, this_data$discrim_abs_scale, this_data$discrim_abs_shape), 0.05), 0.95)
+        out$sigma_reg_free <- this_data$discrim_reg_lb + u_reg * this_data$discrim_reg_upb
+        out$sigma_abs_free <- this_data$discrim_miss_lb + u_abs * this_data$discrim_miss_upb
+        out$discrim_rho <- array(0.0, dim = 1L)
+        if (isTRUE(this_data$const_type == 2)) {
+          orig_out <- orig_init_stan(chain_id = chain_id, this_data = this_data)
+          pin_idx <- c(this_data$restrict_high, this_data$restrict_low)
+          out$sigma_reg_free[pin_idx] <- orig_out$sigma_reg_free[pin_idx]
+        }
       }
+      out
     }
-    out
+    utils::assignInNamespace(".init_stan", patched_init_stan, ns = "idealstan")
   }
-  utils::assignInNamespace(".init_stan", patched_init_stan, ns = "idealstan")
 }
 
 # ------------------------------------------------------------------------------
@@ -457,8 +458,7 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
   t0 <- Sys.time()
 
   # Disable nested Pathfinder init so Pathfinder/Laplace do not run L-BFGS twice
-  # and HMC starts cleanly from our marginal GenBeta initialization when
-  # discrim_corr = TRUE.
+  # and HMC starts cleanly from idealstan's native .init_stan() values.
   init_pf_flag <- FALSE
 
   fit <- tryCatch(
@@ -777,217 +777,6 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
   )
 }
 
-# --- Estimator 4: dwnominate::dwnominate -------------------------------------
-fit_dwnominate_model <- function(rc_list, polarity_idx, spline_degree,
-                                 model_name, uses_miss_items, n_miss_added,
-                                 true_ideal, person_time_grid) {
-  message(sprintf("  Running %s (%d sessions, B=%d bootstrap)",
-                  model_name, length(rc_list), n_boot))
-  t0 <- Sys.time()
-
-  # Run dwnominate in an isolated temp working directory so parallel workers
-  # never collide on Fortran scratch files if dwnominate writes to getwd().
-  run_dwnom_isolated <- function(...) {
-    dw_wd <- tempfile(pattern = paste0("dwnom_", Sys.getpid(), "_"))
-    dir.create(dw_wd, recursive = TRUE, showWarnings = FALSE)
-    old_wd <- setwd(dw_wd)
-    on.exit({
-      setwd(old_wd)
-      unlink(dw_wd, recursive = TRUE)
-    }, add = TRUE)
-    out <- NULL
-    invisible(capture.output(
-      out <- suppressMessages(dwnominate::dwnominate(...))
-    ))
-    out
-  }
-
-  dw_fit <- tryCatch(
-    run_dwnom_isolated(
-      rc_list,
-      dims     = 1,
-      minvotes = 10,
-      id       = "legis_id",
-      polarity = polarity_idx,
-      model    = spline_degree
-    ),
-    error = function(e) {
-      message(sprintf("  %s FAILED: %s", model_name, conditionMessage(e)))
-      NULL
-    }
-  )
-
-  if (is.null(dw_fit) || is.null(dw_fit$legislators)) {
-    return(make_placeholder_df(person_time_grid, model_name, elapsed_secs(t0),
-                               uses_miss_items = uses_miss_items,
-                               fits_discrim_corr = FALSE,
-                               n_miss_items_added = n_miss_added))
-  }
-
-  # Pre-compute imputed rollcall yea/nay parameters per session once
-  rc_all <- dw_fit$rollcalls
-  leg_all <- dw_fit$legislators
-
-  yeas_all <- rc_all$midpoint1D - rc_all$spread1D
-  nays_all <- rc_all$midpoint1D + rc_all$spread1D
-  if (any(is.na(yeas_all) | is.na(nays_all))) {
-    imp_df <- tryCatch({
-      comp <- NULL
-      invisible(capture.output(
-        comp <- mice::complete(mice::mice(data = tibble(yeas = yeas_all, nays = nays_all),
-                                          method = "pmm", m = 1, maxit = 5, printFlag = FALSE))
-      ))
-      comp
-    }, error = function(e) {
-      tibble(
-        yeas = ifelse(is.na(yeas_all), median(yeas_all, na.rm = TRUE), yeas_all),
-        nays = ifelse(is.na(nays_all), median(nays_all, na.rm = TRUE), nays_all)
-      )
-    })
-    yeas_all <- imp_df$yeas
-    nays_all <- imp_df$nays
-  }
-  rc_all$yea_imp <- yeas_all
-  rc_all$nay_imp <- nays_all
-
-  # Compute session-specific vote probability matrices once
-  session_ids <- seq_along(rc_list)
-  session_probs <- lapply(session_ids, function(s) {
-    rc <- rc_list[[s]]
-    n_leg <- nrow(rc$votes)
-    n_vot <- ncol(rc$votes)
-    leg_s <- leg_all %>% dplyr::filter(session == s)
-    rc_s  <- rc_all  %>% dplyr::filter(session == s)
-
-    # Align ideals to rc$votes rows
-    leg_coord <- rep(0, n_leg)
-    m_leg <- match(rownames(rc$votes), leg_s$ID)
-    ok_l <- !is.na(m_leg) & is.finite(leg_s$coord1D[m_leg])
-    leg_coord[ok_l] <- leg_s$coord1D[m_leg[ok_l]]
-
-    # Align rollcall yea/nay to rc$votes cols (by vote order or name)
-    if (nrow(rc_s) == n_vot) {
-      y_vec <- rc_s$yea_imp
-      n_vec <- rc_s$nay_imp
-    } else {
-      y_vec <- rep(median(yeas_all, na.rm = TRUE), n_vot)
-      n_vec <- rep(median(nays_all, na.rm = TRUE), n_vot)
-      k_use <- min(nrow(rc_s), n_vot)
-      if (k_use > 0) {
-        y_vec[seq_len(k_use)] <- rc_s$yea_imp[seq_len(k_use)]
-        n_vec[seq_len(k_use)] <- rc_s$nay_imp[seq_len(k_use)]
-      }
-    }
-
-    vp <- tryCatch({
-      p_mat <- NULL
-      invisible(capture.output(
-        p_mat <- wnominate::nomprob(
-          yea       = matrix(y_vec, ncol = 1),
-          nay       = matrix(n_vec, ncol = 1),
-          ideal     = matrix(leg_coord, ncol = 1),
-          Beta      = dw_fit$beta,
-          dimweight = dw_fit$weights
-        )
-      ))
-      p_mat
-    }, error = function(e) matrix(0.5, nrow = n_leg, ncol = n_vot))
-
-    vp[is.na(vp)] <- 0.5
-    pmin(pmax(vp, 0), 1)
-  })
-
-  # Parametric bootstrap (sequential inside worker to avoid nested forks)
-  over_boot <- lapply(seq_len(n_boot), function(b) {
-    boot_rc_list <- lapply(session_ids, function(s) {
-      rc <- rc_list[[s]]
-      vp <- session_probs[[s]]
-      new_votes <- matrix(
-        as.numeric(rbinom(length(rc$votes), size = 1, prob = as.numeric(vp))),
-        nrow = nrow(rc$votes), ncol = ncol(rc$votes)
-      )
-      # Preserve original missingness pattern (or ensure at least 1 NA)
-      orig_na <- is.na(rc$votes)
-      if (any(orig_na)) {
-        new_votes[orig_na] <- NA_real_
-      } else {
-        new_votes[sample(length(new_votes), 1)] <- NA_real_
-      }
-      attributes(new_votes) <- attributes(rc$votes)
-      rc$votes <- new_votes
-      rc
-    })
-
-    boot_fit <- tryCatch(
-      run_dwnom_isolated(
-        boot_rc_list,
-        dims     = 1,
-        minvotes = 10,
-        lop      = 0,
-        id       = "legis_id",
-        polarity = polarity_idx,
-        start    = dw_fit$start,
-        model    = spline_degree
-      ),
-      error = function(e) NULL
-    )
-
-    if (is.null(boot_fit) || is.null(boot_fit$legislators)) return(NULL)
-    boot_fit$legislators %>%
-      dplyr::select(coord1D, ID, session) %>%
-      mutate(
-        bootstrap = b,
-        coord1D   = as.numeric(scale(coord1D))
-      )
-  }) %>% bind_rows()
-
-  elap <- elapsed_secs(t0)
-
-  if (nrow(over_boot) > 0 && length(unique(over_boot$bootstrap)) >= 20) {
-    dw_unc <- over_boot %>%
-      group_by(ID, session) %>%
-      summarise(
-        ideal_point      = mean(coord1D, na.rm = TRUE),
-        ideal_point_low  = quantile(coord1D, 0.025, na.rm = TRUE),
-        ideal_point_high = quantile(coord1D, 0.975, na.rm = TRUE),
-        .groups = "drop"
-      )
-  } else {
-    dw_unc <- dw_fit$legislators %>%
-      dplyr::select(coord1D, ID, session) %>%
-      mutate(
-        ideal_point      = as.numeric(scale(coord1D)),
-        ideal_point_low  = NA_real_,
-        ideal_point_high = NA_real_
-      )
-  }
-
-  dw_df <- dw_unc %>%
-    transmute(
-      person_id        = str_extract(as.character(ID), "[0-9]+"),
-      time_id          = as.numeric(session),
-      ideal_point      = ideal_point,
-      ideal_point_low  = ideal_point_low,
-      ideal_point_high = ideal_point_high,
-      model            = model_name,
-      time_elapsed     = as.difftime(elap, units = "secs")
-    )
-
-  # Ensure full person x time grid (DW-NOMINATE can drop legislators with < minvotes)
-  dw_df <- person_time_grid %>%
-    left_join(dw_df, by = c("person_id", "time_id")) %>%
-    mutate(
-      model        = model_name,
-      time_elapsed = as.difftime(elap, units = "secs")
-    )
-
-  attach_model_meta(
-    dw_df, true_ideal = true_ideal,
-    uses_miss_items = uses_miss_items, fits_discrim_corr = FALSE,
-    n_miss_items_added = n_miss_added
-  )
-}
-
 # ------------------------------------------------------------------------------
 # 4. Single simulation replication
 # ------------------------------------------------------------------------------
@@ -1083,7 +872,7 @@ simulate_task <- function(task_id) {
   true_ideal$true_est_coef <- unname(coef(c1)[4])
 
   # Shared identification anchors (highest/lowest mean ideal point for
-  # MCMCpack / emIRT / DW-NOMINATE; highest/lowest vote discrim for idealstan)
+  # MCMCpack / emIRT; highest/lowest vote discrim for idealstan)
   person_means <- rowMeans(sim_data@simul_data$true_person)
   constraint_ids <- c(
     order(person_means, decreasing = TRUE)[seq_len(num_ids)],
@@ -1319,78 +1108,7 @@ simulate_task <- function(task_id) {
   }
 
   # ----------------------------------------------------------------------------
-  # D. DW-NOMINATE (observed-only AND doubled with missingness indicators)
-  # ----------------------------------------------------------------------------
-  if (has_dwnominate) {
-    polarity_idx <- order(person_means, decreasing = TRUE)[1]
-
-    build_rc_list <- function(add_miss = FALSE) {
-      lapply(seq_len(Tpts), function(t_idx) {
-        j_t <- which(item_time_map == t_idx)
-        rc_mat <- obs_mat_01[, j_t, drop = FALSE]
-        colnames(rc_mat) <- paste0("vote_", j_t)
-
-        if (add_miss) {
-          j_m <- intersect(j_t, keep_miss_cols)
-          if (length(j_m) > 0) {
-            m_mat <- miss_mat_01[, j_m, drop = FALSE]
-            colnames(m_mat) <- paste0("miss_", j_m)
-            rc_mat <- cbind(rc_mat, m_mat)
-          }
-        }
-
-        # Ensure at least 1 NA in matrix (avoids dwnominate edge case on complete data)
-        if (!any(is.na(rc_mat))) {
-          rc_mat[sample(length(rc_mat), 1)] <- NA_real_
-        }
-        rownames(rc_mat) <- paste0("legis_", seq_len(N))
-
-        rc_obj <- pscl::rollcall(
-          data        = rc_mat,
-          yea         = 1,
-          nay         = 0,
-          missing     = NA,
-          legis.names = rownames(rc_mat),
-          vote.names  = colnames(rc_mat),
-          legis.data  = data.frame(
-            legis_id = rownames(rc_mat),
-            party    = as.character(as.integer(runif(N) > 0.5))
-          )
-        )
-        names(attr(rc_obj$votes, "dimnames")) <- c("legis_id", "vote.names")
-        rc_obj
-      })
-    }
-
-    # 1. Observed-only DW-NOMINATE
-    model_results[["DW-NOMINATE"]] <- fit_dwnominate_model(
-      rc_list          = build_rc_list(add_miss = FALSE),
-      polarity_idx     = polarity_idx,
-      spline_degree    = spline_degree,
-      model_name       = "DW-NOMINATE",
-      uses_miss_items  = FALSE,
-      n_miss_added     = NA_integer_,
-      true_ideal       = true_ideal,
-      person_time_grid = person_time_grid
-    )
-
-    # 2. Doubled DW-NOMINATE (+ missingness indicator items: 1 = absent, 0 = present)
-    if (missingness && include_miss_items && n_miss_added > 0L) {
-      model_results[["DW-NOMINATE_miss"]] <- fit_dwnominate_model(
-        rc_list          = build_rc_list(add_miss = TRUE),
-        polarity_idx     = polarity_idx,
-        spline_degree    = spline_degree,
-        model_name       = "DW-NOMINATE_miss",
-        uses_miss_items  = TRUE,
-        n_miss_added     = n_miss_added,
-        true_ideal       = true_ideal,
-        person_time_grid = person_time_grid
-      )
-    }
-  }
-
-  # ----------------------------------------------------------------------------
-  # E. Combine estimates, merge truth, and run downstream regression
+  # D. Combine estimates, merge truth, and run downstream regression
   # ----------------------------------------------------------------------------
   combined_ideal_points <- bind_rows(model_results) %>%
     left_join(true_ideal, by = c("person_id", "time_id")) %>%

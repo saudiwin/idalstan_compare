@@ -480,38 +480,59 @@ res_p3 %>%
     p = signif(p_orig, 3), sig = sig_stars(p_orig)
   ) %>% print(n = 40, width = 140)
 
-# Combined master CSV
+# Combined master CSV (keeps all estimated models)
 all_res <- bind_rows(res_p1, res_p2, res_p3)
 write_csv(all_res, file.path(outdir, "replication_all_models.csv"))
 
 # ==============================================================================
 # PLOTS: Coefficient & Inference Comparison Plots across All Three Papers
 # ==============================================================================
-label_levels <- rev(unique(all_res$score_label))
+# By default, show Original Published (Voeten/Bailey) + GP models excluding
+# all_abs and all_abs + corr (set PLOT_ALL_MODELS=1 to plot every model).
+plot_all_models <- tolower(Sys.getenv("PLOT_ALL_MODELS", "0")) %in% c("1", "true", "yes")
+filter_plot_df <- function(df) {
+  if (plot_all_models) return(df)
+  df %>% filter(spec == "original" | (time_proc == "GP" & spec != "all_abs"))
+}
+
+preferred_order <- c(
+  "Original Published (Voeten/Bailey)",
+  "Voeten/Bailey (Apr 2020, recomputed)",
+  "idealstan: Observed only (MAR) (GP)",
+  "idealstan: Strict same-day strategic (GP)",
+  "idealstan: Strict same-day strategic + corr (GP)",
+  "idealstan: Strategic (drop Art.19/instab.) + corr (GP)"
+)
+plot_res_all <- filter_plot_df(all_res)
+present_labels <- unique(plot_res_all$score_label)
+label_levels <- rev(c(intersect(preferred_order, present_labels),
+                      setdiff(present_labels, preferred_order)))
 
 make_color_group <- function(df) {
-  df %>% mutate(
-    score_label = factor(score_label, levels = label_levels),
-    grp = case_when(
-      spec %in% c("original", "voeten") ~ "Published Voeten/Bailey",
-      spec == "mar"                     ~ "idealstan: MAR (Observed only)",
-      spec == "strict_strategic_abs"    ~ "idealstan: Strict Same-Day Strategic",
-      TRUE                              ~ "idealstan: Broad / All Absences"
-    ),
-    grp = factor(grp, levels = c(
-      "Published Voeten/Bailey",
-      "idealstan: MAR (Observed only)",
-      "idealstan: Strict Same-Day Strategic",
-      "idealstan: Broad / All Absences"
-    ))
-  )
+  df %>%
+    filter_plot_df() %>%
+    mutate(
+      score_label = factor(score_label, levels = label_levels),
+      grp = case_when(
+        spec %in% c("original", "voeten") ~ "Published Voeten/Bailey",
+        spec == "mar"                     ~ "idealstan: MAR (Observed only)",
+        spec == "strict_strategic_abs"    ~ "idealstan: Strict Same-Day Strategic",
+        TRUE                              ~ "idealstan: Strategic (drop Art.19/instab.)"
+      ),
+      grp = factor(grp, levels = c(
+        "Published Voeten/Bailey",
+        "idealstan: MAR (Observed only)",
+        "idealstan: Strict Same-Day Strategic",
+        "idealstan: Strategic (drop Art.19/instab.)"
+      ))
+    )
 }
 
 pal <- c(
-  "Published Voeten/Bailey"              = "#1b1b1b",
-  "idealstan: MAR (Observed only)"       = "#2b6cb0",
-  "idealstan: Strict Same-Day Strategic" = "#2f855a",
-  "idealstan: Broad / All Absences"      = "#c53030"
+  "Published Voeten/Bailey"                    = "#1b1b1b",
+  "idealstan: MAR (Observed only)"             = "#2b6cb0",
+  "idealstan: Strict Same-Day Strategic"       = "#2f855a",
+  "idealstan: Strategic (drop Art.19/instab.)" = "#c53030"
 )
 
 # Plot 1: Destradi & Vullers (2024) — 4 headline specs (using country-clustered 95% CI + iid inner bar)
@@ -527,11 +548,11 @@ p1_df <- res_p1 %>%
 
 g1 <- ggplot(p1_df, aes(x = estimate, y = score_label, colour = grp)) +
   geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
-  geom_errorbarh(aes(xmin = estimate - 1.96 * se_alt, xmax = estimate + 1.96 * se_alt),
-                 height = 0, linewidth = 0.55, alpha = 0.65) +
-  geom_errorbarh(aes(xmin = estimate - 1.96 * se_orig, xmax = estimate + 1.96 * se_orig),
-                 height = 0.22, linewidth = 1.15) +
-  geom_point(size = 2.3) +
+  geom_errorbar(aes(xmin = estimate - 1.96 * se_alt, xmax = estimate + 1.96 * se_alt),
+                width = 0, linewidth = 0.55, alpha = 0.65, orientation = "y") +
+  geom_errorbar(aes(xmin = estimate - 1.96 * se_orig, xmax = estimate + 1.96 * se_orig),
+                width = 0.22, linewidth = 1.15, orientation = "y") +
+  geom_point(size = 2.4) +
   facet_wrap(~ panel_lbl, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
   labs(
@@ -542,15 +563,15 @@ g1 <- ggplot(p1_df, aes(x = estimate, y = score_label, colour = grp)) +
   theme_minimal(base_size = 10) +
   theme(legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig_rep1_destradi2024.png"), g1, width = 11.5, height = 7.2, dpi = 200)
+ggsave(file.path(outdir, "fig_rep1_destradi2024.png"), g1, width = 11.5, height = 5.6, dpi = 200)
 
 # Plot 2: Von Borzyskowski & Vabulas (2019) — Table 1 Models 3 & 4
 p2_df <- res_p2 %>% make_color_group()
 
 g2 <- ggplot(p2_df, aes(x = estimate, y = score_label, colour = grp)) +
   geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
-  geom_errorbarh(aes(xmin = estimate - 1.96 * se_orig, xmax = estimate + 1.96 * se_orig),
-                 height = 0.22, linewidth = 0.9) +
+  geom_errorbar(aes(xmin = estimate - 1.96 * se_orig, xmax = estimate + 1.96 * se_orig),
+                width = 0.22, linewidth = 0.9, orientation = "y") +
   geom_point(size = 2.5) +
   facet_wrap(~ model, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
@@ -562,7 +583,7 @@ g2 <- ggplot(p2_df, aes(x = estimate, y = score_label, colour = grp)) +
   theme_minimal(base_size = 10) +
   theme(legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig_rep2_vonborzyskowski2019.png"), g2, width = 11, height = 5.2, dpi = 200)
+ggsave(file.path(outdir, "fig_rep2_vonborzyskowski2019.png"), g2, width = 11, height = 4.2, dpi = 200)
 
 # Plot 3: Kaya & Woo (2022) — 2015 & 2018 AIIB Voting Shares + Membership Selection
 p3_df <- res_p3 %>%
@@ -573,8 +594,8 @@ p3_df <- res_p3 %>%
 
 g3 <- ggplot(p3_df, aes(x = estimate, y = score_label, colour = grp)) +
   geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
-  geom_errorbarh(aes(xmin = estimate - 1.96 * se_orig, xmax = estimate + 1.96 * se_orig),
-                 height = 0.22, linewidth = 0.9) +
+  geom_errorbar(aes(xmin = estimate - 1.96 * se_orig, xmax = estimate + 1.96 * se_orig),
+                width = 0.22, linewidth = 0.9, orientation = "y") +
   geom_point(size = 2.5) +
   facet_wrap(~ panel_lbl, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
@@ -586,7 +607,7 @@ g3 <- ggplot(p3_df, aes(x = estimate, y = score_label, colour = grp)) +
   theme_minimal(base_size = 10) +
   theme(legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig_rep3_kayawoo2022.png"), g3, width = 11.5, height = 7.2, dpi = 200)
+ggsave(file.path(outdir, "fig_rep3_kayawoo2022.png"), g3, width = 11.5, height = 5.6, dpi = 200)
 
 # Plot 4: Cross-paper t/z-statistic heatmap / comparison across key tests
 key_tests <- bind_rows(
@@ -599,6 +620,7 @@ key_tests <- bind_rows(
   res_p3 %>% filter(model == "App F3 M7 (2018): Comprehensive")%>% mutate(test = "P3: ChnDist -> AIIB\n(2018 M7)", stat = stat_orig),
   res_p3 %>% filter(model == "App F3 (2018): US Distance")     %>% mutate(test = "P3: USDist -> AIIB\n(2018 F3)",  stat = stat_orig)
 ) %>%
+  filter_plot_df() %>%
   mutate(
     score_label = factor(score_label, levels = label_levels),
     abs_stat = abs(stat),
@@ -613,7 +635,7 @@ key_tests <- bind_rows(
 
 g4 <- ggplot(key_tests, aes(x = test, y = score_label, fill = sig_cat)) +
   geom_tile(colour = "white", linewidth = 0.6) +
-  geom_text(aes(label = sprintf("%+.2f", stat)), size = 3.1, fontface = "bold") +
+  geom_text(aes(label = sprintf("%+.2f", stat)), size = 3.2, fontface = "bold") +
   scale_fill_manual(values = c(
     "p < 0.01"         = "#2b6cb0",
     "p < 0.05"         = "#63b3ed",
@@ -628,6 +650,6 @@ g4 <- ggplot(key_tests, aes(x = test, y = score_label, fill = sig_cat)) +
   theme_minimal(base_size = 10) +
   theme(axis.text.x = element_text(angle = 20, hjust = 1), legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig_rep_overview_tstats.png"), g4, width = 12, height = 6.2, dpi = 200)
+ggsave(file.path(outdir, "fig_rep_overview_tstats.png"), g4, width = 12, height = 4.6, dpi = 200)
 
 cat(sprintf("\nAll replication tables and plots written to %s/\n", outdir))
