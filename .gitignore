@@ -6,3 +6,7 @@
 
 /.quarto/
 **/*.quarto_ipynb
+faster_project_description.aux
+faster_project_description.log
+faster_project_description.out
+faster_project_description.pdf

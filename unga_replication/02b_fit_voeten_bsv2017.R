@@ -13,11 +13,11 @@
 #   DATA_RDS    ("data/unga/unga_merged_1946_2023.rds")
 #   ERA         ("full" | "modern")
 #   NCHAINS     (4)
-#   BURN        (4000; matches BSV 2017)
-#   NSAMP       (20000; matches BSV 2017)
-#   THIN        (20 -> 1,000 draws/chain x 4 chains = 4,000 total draws)
+#   BURN        (20000; 5x longer burn-in for tight multi-chain Rhat)
+#   NSAMP       (80000; 4x longer sampling for high bulk/tail ESS)
+#   THIN        (80 -> 1,000 draws/chain x 4 chains = 4,000 total draws)
 #   SMOOTH      (0.5; BSV 2017 main specification)
-#   SIGMA_MH    (0.2/3; Johnson & Albert / BSV 2017 cutpoint proposal SD)
+#   SIGMA_MH    (0.30; tuned cutpoint MH proposal SD -> ~43% accept, exact same target posterior)
 #   NCORES      (4)
 #   SEED        (202617)
 #   OUTDIR      ("results/voeten_bsv")
@@ -58,17 +58,17 @@ env_int <- function(name, default) as.integer(env_num(name, default))
 data_rds   <- env_str("DATA_RDS", "data/unga/unga_merged_1946_2023.rds")
 era        <- env_str("ERA", "full")
 nchains    <- env_int("NCHAINS", 4L)
-n_burn     <- env_int("BURN", 4000L)
-n_samp     <- env_int("NSAMP", 20000L)
-thin       <- env_int("THIN", 20L)
+n_burn     <- env_int("BURN", 20000L)
+n_samp     <- env_int("NSAMP", 80000L)
+thin       <- env_int("THIN", 80L)
 smooth_par <- env_num("SMOOTH", 0.5)
-sigma_mh   <- env_num("SIGMA_MH", 0.2 / 3)
+sigma_mh   <- env_num("SIGMA_MH", 0.30)
 ncores     <- env_int("NCORES", min(nchains, max(1L, parallel::detectCores() - 1L)))
 base_seed  <- env_int("SEED", 202617L)
 outdir     <- env_str("OUTDIR", "results/voeten_bsv")
 run_tag    <- env_str("RUN_TAG", sprintf("unga_%s_bsv2017_mar_mcmc", era))
 cpp_file   <- env_str("CPP_FILE", "unga_replication/bsv2017_mcmc.cpp")
-print_ev   <- env_int("PRINT_EVERY", 2000L)
+print_ev   <- env_int("PRINT_EVERY", 10000L)
 
 stopifnot(era %in% c("full", "modern"))
 stopifnot(n_samp %% thin == 0L)
@@ -182,11 +182,13 @@ cs_end0   <- cumsum(cs_counts)
 # ------------------------------------------------------------------------------
 # 2. Exact BSV 2017 starting values (with small per-chain jitter)
 # ------------------------------------------------------------------------------
-# Cutpoint starts: -1 + 2 * cumulative vote share (clamped safely inside (-6.5, 6.5))
+# Cutpoint starts: -1 + 2 * cumulative vote share (clamped safely inside (-6.5, 6.5));
+# start boundary-unidentified g2 (items with 0 No votes) near the plateau center (+5.0)
 p_yes  <- items_tbl$n_yes  / items_tbl$n_votes
 p_abst <- items_tbl$n_abst / items_tbl$n_votes
 g1_base <- pmin(pmax(-1 + 2 * p_yes, -6.0), 5.5)
 g2_base <- pmin(pmax(-1 + 2 * (p_yes + p_abst), g1_base + 0.15), 6.0)
+g2_base[items_tbl$n_no == 0L] <- pmax(g1_base[items_tbl$n_no == 0L] + 1.0, 5.0)
 
 # Polarity starts from USA vs Russia vote on each bridged item (exact UN_Ideal_Rcpp.R)
 us_votes <- votes %>% filter(ccode == 2L) %>%
@@ -325,30 +327,76 @@ bt_diag <- calc_diag(beta_arr)
 g1_diag <- calc_diag(g1_arr)
 g2_diag <- calc_diag(g2_arr)
 
+has_no   <- items_tbl$n_no > 0L
+has_yes  <- items_tbl$n_yes > 0L
+block_stats <- function(d, nm) {
+  tibble(
+    block         = nm,
+    n_par         = nrow(d),
+    max_rhat      = max(d$rhat, na.rm = TRUE),
+    p99_rhat      = unname(quantile(d$rhat, 0.99, na.rm = TRUE)),
+    pct_rhat_105  = 100 * mean(d$rhat > 1.05, na.rm = TRUE),
+    pct_rhat_101  = 100 * mean(d$rhat > 1.01, na.rm = TRUE),
+    med_ess_bulk  = median(d$ess_bulk, na.rm = TRUE),
+    min_ess_bulk  = min(d$ess_bulk, na.rm = TRUE),
+    med_ess_tail  = median(d$ess_tail, na.rm = TRUE)
+  )
+}
+by_block_diag <- bind_rows(
+  block_stats(th_diag, "theta (ideal points)"),
+  block_stats(bt_diag, "beta (discriminations)"),
+  block_stats(g1_diag[has_yes, , drop = FALSE], "gamma1 (identified)"),
+  block_stats(g2_diag[has_no,  , drop = FALSE], "gamma2 (identified, n_no>0)"),
+  if (any(!has_no)) block_stats(g2_diag[!has_no, , drop = FALSE], "gamma2 (plateau, n_no==0)")
+)
+
+ident_rhat <- c(th_diag$rhat, bt_diag$rhat, g1_diag$rhat[has_yes], g2_diag$rhat[has_no])
+ident_essb <- c(th_diag$ess_bulk, bt_diag$ess_bulk, g1_diag$ess_bulk[has_yes], g2_diag$ess_bulk[has_no])
+ident_esst <- c(th_diag$ess_tail, bt_diag$ess_tail, g1_diag$ess_tail[has_yes], g2_diag$ess_tail[has_no])
+
 all_rhat <- c(th_diag$rhat, bt_diag$rhat, g1_diag$rhat, g2_diag$rhat)
 all_essb <- c(th_diag$ess_bulk, bt_diag$ess_bulk, g1_diag$ess_bulk, g2_diag$ess_bulk)
 all_esst <- c(th_diag$ess_tail, bt_diag$ess_tail, g1_diag$ess_tail, g2_diag$ess_tail)
 
 diag_summary <- list(
-  elapsed_sec   = elapsed_sec,
-  use_method    = "mcmc_bsv2017_rcpp",
-  n_chains      = nchains,
-  n_draws_total = n_keep * nchains,
-  mh_accept     = vapply(chains, `[[`, numeric(1), "mh_accept"),
-  max_rhat      = max(all_rhat, na.rm = TRUE),
-  p99_rhat      = unname(quantile(all_rhat, 0.99, na.rm = TRUE)),
-  prop_rhat_105 = mean(all_rhat > 1.05, na.rm = TRUE),
-  prop_rhat_101 = mean(all_rhat > 1.01, na.rm = TRUE),
-  min_ess_bulk  = min(all_essb, na.rm = TRUE),
-  med_ess_bulk  = median(all_essb, na.rm = TRUE),
-  min_ess_tail  = min(all_esst, na.rm = TRUE),
-  med_ess_tail  = median(all_esst, na.rm = TRUE)
+  elapsed_sec          = elapsed_sec,
+  use_method           = "mcmc_bsv2017_rcpp",
+  n_chains             = nchains,
+  n_draws_total        = n_keep * nchains,
+  mh_accept            = vapply(chains, `[[`, numeric(1), "mh_accept"),
+  max_rhat             = max(all_rhat, na.rm = TRUE),
+  p99_rhat             = unname(quantile(all_rhat, 0.99, na.rm = TRUE)),
+  prop_rhat_105        = mean(all_rhat > 1.05, na.rm = TRUE),
+  prop_rhat_101        = mean(all_rhat > 1.01, na.rm = TRUE),
+  min_ess_bulk         = min(all_essb, na.rm = TRUE),
+  med_ess_bulk         = median(all_essb, na.rm = TRUE),
+  min_ess_tail         = min(all_esst, na.rm = TRUE),
+  med_ess_tail         = median(all_esst, na.rm = TRUE),
+  ident_max_rhat       = max(ident_rhat, na.rm = TRUE),
+  ident_p99_rhat       = unname(quantile(ident_rhat, 0.99, na.rm = TRUE)),
+  ident_prop_rhat_105  = mean(ident_rhat > 1.05, na.rm = TRUE),
+  ident_min_ess_bulk   = min(ident_essb, na.rm = TRUE),
+  ident_med_ess_bulk   = median(ident_essb, na.rm = TRUE),
+  theta_max_rhat       = max(th_diag$rhat, na.rm = TRUE),
+  theta_p99_rhat       = unname(quantile(th_diag$rhat, 0.99, na.rm = TRUE)),
+  theta_prop_rhat_105  = mean(th_diag$rhat > 1.05, na.rm = TRUE),
+  theta_min_ess_bulk   = min(th_diag$ess_bulk, na.rm = TRUE),
+  theta_med_ess_bulk   = median(th_diag$ess_bulk, na.rm = TRUE),
+  by_block             = by_block_diag
 )
 
-cat(sprintf("Diagnostics: max_rhat=%.3f | p99_rhat=%.4f | rhat>1.05=%.2f%% | med_ess_bulk=%.0f | min_ess_bulk=%.1f\n",
+cat(sprintf("Diagnostics (ALL):   max_rhat=%.3f | p99_rhat=%.4f | rhat>1.05=%.2f%% | med_ess_bulk=%.0f | min_ess_bulk=%.1f\n",
             diag_summary$max_rhat, diag_summary$p99_rhat,
             100 * diag_summary$prop_rhat_105,
             diag_summary$med_ess_bulk, diag_summary$min_ess_bulk))
+cat(sprintf("Diagnostics (IDENT): max_rhat=%.3f | p99_rhat=%.4f | rhat>1.05=%.2f%% | med_ess_bulk=%.0f | min_ess_bulk=%.1f\n",
+            diag_summary$ident_max_rhat, diag_summary$ident_p99_rhat,
+            100 * diag_summary$ident_prop_rhat_105,
+            diag_summary$ident_med_ess_bulk, diag_summary$ident_min_ess_bulk))
+print(by_block_diag %>% mutate(across(c(max_rhat, p99_rhat), ~ round(.x, 4)),
+                               across(c(pct_rhat_105, pct_rhat_101), ~ round(.x, 2)),
+                               across(c(med_ess_bulk, min_ess_bulk, med_ess_tail), ~ round(.x, 1))),
+      n = 10, width = 120)
 
 # ------------------------------------------------------------------------------
 # 6. Compare against published Bailey/Strezhnev/Voeten scores (1946-2019)

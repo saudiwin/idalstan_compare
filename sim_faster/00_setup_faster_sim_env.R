@@ -36,7 +36,7 @@ options(repos = c(
 cran_pkgs <- c(
   "remotes", "tidyverse", "posterior", "cmdstanr",
   "future", "future.apply", "MCMCpack", "emIRT",
-  "pcaPP", "Hmisc", "ggthemes"
+  "loo", "pcaPP", "Hmisc", "ggthemes"
 )
 missing_pkgs <- cran_pkgs[!vapply(cran_pkgs, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_pkgs) > 0) {
@@ -104,7 +104,7 @@ for (stan_name in c("irt_standard_map.stan", "sim_gp.stan")) {
 
 cat("\n=== Package verification ===\n")
 check_pkgs <- c("idealstan", "MCMCpack", "emIRT",
-                "cmdstanr", "posterior", "pcaPP", "tidyverse")
+                "cmdstanr", "posterior", "loo", "pcaPP", "tidyverse")
 vers <- vapply(check_pkgs, function(p) as.character(packageVersion(p)), character(1))
 print(vers)
 cat("\n=== FASTER simulation environment setup complete! ===\n")

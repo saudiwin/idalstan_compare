@@ -48,6 +48,9 @@
 #   MCMC_ITER           (40000; MCMCdynamicIRT1d sampling iterations)
 #   MCMC_THIN           (20; MCMCdynamicIRT1d thinning)
 #   N_BOOT              (200; parametric bootstrap reps for emIRT)
+#   COMPUTE_LOO         (1; compute exact PSIS-LOO & WAIC on shared obs & joint data)
+#   LOO_CHUNK_SIZE      (4000; obs per chunk for memory-safe PSIS-LOO)
+#   EMIRT_LOO_DRAWS     (1000; variational posterior draws for emIRT PSIS-LOO)
 #   CMDSTAN_PATH        ("" -> default cmdstanr::cmdstan_path())
 # ------------------------------------------------------------------------------
 
@@ -124,6 +127,9 @@ mcmc_burnin        <- env_int("MCMC_BURNIN", 20000L)
 mcmc_iter          <- env_int("MCMC_ITER", 40000L)
 mcmc_thin          <- env_int("MCMC_THIN", 20L)
 n_boot             <- env_int("N_BOOT", 200L)
+compute_loo        <- env_lgl("COMPUTE_LOO", TRUE)
+loo_chunk_size     <- env_int("LOO_CHUNK_SIZE", 4000L)
+emirt_loo_draws    <- env_int("EMIRT_LOO_DRAWS", 1000L)
 cmdstan_path_user  <- env_str("CMDSTAN_PATH", "")
 
 stopifnot(time_process %in% c("random", "GP", "splines", "AR"))
@@ -171,6 +177,10 @@ load_optional_pkg <- function(pkg, group_name) {
 has_mcmcpack  <- load_optional_pkg("MCMCpack", "mcmcpack")
 has_emirt     <- load_optional_pkg("emIRT", "emirt")
 has_idealstan <- ("idealstan" %in% active_groups)
+has_loo       <- compute_loo && requireNamespace("loo", quietly = TRUE)
+if (compute_loo && !has_loo) {
+  warning("Package 'loo' is not installed; skipping PSIS-LOO / WAIC computation.")
+}
 
 # Re-attach dplyr on top of the search path so MASS (pulled in by MCMCpack)
 # cannot mask dplyr::select() or dplyr::filter().
@@ -194,8 +204,8 @@ cat(sprintf("  TIMEPROC = %s | TIMESD = %g | TRUECOEF = %g\n",
             time_process, time_sd_input, true_coef))
 cat(sprintf("  MISSING = %s | DISCRIM_CORR = %g | INCLUDE_MISS_ITEMS = %s | FIT_DISCRIM_CORR = %s\n",
             missingness, true_discrim_corr, include_miss_items, fit_discrim_corr))
-cat(sprintf("  Active groups: idealstan=%s, emIRT=%s, MCMCpack=%s\n",
-            has_idealstan, has_emirt, has_mcmcpack))
+cat(sprintf("  Active groups: idealstan=%s, emIRT=%s, MCMCpack=%s | PSIS-LOO=%s\n",
+            has_idealstan, has_emirt, has_mcmcpack, has_loo))
 cat(sprintf("  idealstan = %s | CmdStan = %s | cores = %d (workers=%d x cores_per_task=%d)\n",
             as.character(pkg_ver), as.character(cmdstanr::cmdstan_version()),
             total_cores, num_workers, cores_per_task))
@@ -257,10 +267,154 @@ elapsed_secs <- function(t0) {
   as.numeric(difftime(Sys.time(), t0, units = "secs"))
 }
 
+# Memory-safe chunked exact PSIS-LOO + WAIC helper (cores = 1L so it never
+# nested-forks inside parallel::mclapply workers).
+empty_loo_summary <- function() {
+  list(
+    n            = NA_integer_,
+    elpd_loo     = NA_real_,
+    se_elpd_loo  = NA_real_,
+    looic        = NA_real_,
+    p_loo        = NA_real_,
+    waic         = NA_real_,
+    p_waic       = NA_real_,
+    pareto_k_bad = NA_real_,
+    mean_elpd    = NA_real_,
+    elpd_i       = NULL
+  )
+}
+
+compute_loo_chunked <- function(N_cells, chain_id = NULL, chunk_size = loo_chunk_size, ll_fn) {
+  if (!has_loo || is.null(N_cells) || N_cells < 2L) return(empty_loo_summary())
+  tryCatch({
+    elpd_i <- numeric(N_cells)
+    ploo_i <- numeric(N_cells)
+    pk_i   <- numeric(N_cells)
+    lppd_i <- numeric(N_cells)
+    pw_i   <- numeric(N_cells)
+
+    n_chunks <- ceiling(N_cells / chunk_size)
+    for (ci in seq_len(n_chunks)) {
+      i0  <- (ci - 1L) * chunk_size + 1L
+      i1  <- min(N_cells, ci * chunk_size)
+      idx <- i0:i1
+
+      ll <- ll_fn(idx)
+      ll[!is.finite(ll)] <- -700
+      ll <- pmax(ll, -700)
+
+      m_max       <- apply(ll, 2L, max)
+      lppd_i[idx] <- m_max + log(colMeans(exp(sweep(ll, 2L, m_max, "-"))))
+      pw_i[idx]   <- apply(ll, 2L, var)
+
+      r_eff <- if (!is.null(chain_id)) {
+        loo::relative_eff(exp(ll), chain_id = chain_id, cores = 1L)
+      } else {
+        NA
+      }
+      lc <- suppressWarnings(loo::loo(ll, r_eff = r_eff, cores = 1L))
+      elpd_i[idx] <- lc$pointwise[, "elpd_loo"]
+      ploo_i[idx] <- lc$pointwise[, "p_loo"]
+      pk_i[idx]   <- lc$diagnostics$pareto_k
+    }
+
+    elpd_sum <- sum(elpd_i)
+    list(
+      n            = as.integer(N_cells),
+      elpd_loo     = elpd_sum,
+      se_elpd_loo  = sqrt(N_cells * var(elpd_i)),
+      looic        = -2 * elpd_sum,
+      p_loo        = sum(ploo_i),
+      waic         = -2 * sum(lppd_i - pw_i),
+      p_waic       = sum(pw_i),
+      pareto_k_bad = mean(pk_i > 0.7),
+      mean_elpd    = elpd_sum / N_cells,
+      elpd_i       = elpd_i
+    )
+  }, error = function(e) {
+    message(sprintf("    LOO computation failed: %s", conditionMessage(e)))
+    empty_loo_summary()
+  })
+}
+
+# Paired pointwise ELPD difference and exact SE (matching loo::loo_compare)
+paired_elpd_diff <- function(elpd_m, elpd_ref) {
+  if (is.null(elpd_m) || is.null(elpd_ref) || length(elpd_m) != length(elpd_ref) || length(elpd_m) < 2L) {
+    return(c(diff = NA_real_, se = NA_real_))
+  }
+  d <- elpd_m - elpd_ref
+  if (!all(is.finite(d))) return(c(diff = NA_real_, se = NA_real_))
+  if (all(d == 0)) return(c(diff = 0, se = 0))
+  c(diff = sum(d), se = sqrt(length(d) * var(d)))
+}
+
+# Exact oracle out-of-sample ELPD & KL divergence from true DGP probabilities
+# (free of variational PSIS-LOO p_loo under-dispersion bias)
+empty_oracle_summary <- function() {
+  list(
+    oracle_elpd_obs   = NA_real_,
+    kl_div_obs        = NA_real_,
+    oracle_elpd_joint = NA_real_,
+    kl_div_joint      = NA_real_
+  )
+}
+
+compute_oracle_obs <- function(p_true, prob_fn, chunk_size = loo_chunk_size) {
+  N_c <- length(p_true)
+  if (!has_loo || N_c < 2L || any(!is.finite(p_true))) {
+    return(c(elpd = NA_real_, kl = NA_real_))
+  }
+  tryCatch({
+    p_hat <- numeric(N_c)
+    n_ch <- ceiling(N_c / chunk_size)
+    for (ci in seq_len(n_ch)) {
+      idx <- ((ci - 1L) * chunk_size + 1L):min(N_c, ci * chunk_size)
+      p_hat[idx] <- prob_fn(idx)
+    }
+    eps <- 1e-12
+    p_h <- pmin(pmax(p_hat, eps), 1 - eps)
+    p_t <- pmin(pmax(p_true, eps), 1 - eps)
+    elpd_o <- sum(p_t * log(p_h) + (1 - p_t) * log(1 - p_h))
+    ceil_o <- sum(p_t * log(p_t) + (1 - p_t) * log(1 - p_t))
+    c(elpd = elpd_o, kl = (ceil_o - elpd_o) / N_c)
+  }, error = function(e) c(elpd = NA_real_, kl = NA_real_))
+}
+
+compute_oracle_joint <- function(q_true, p_true, prob_q_fn, prob_p_fn, chunk_size = loo_chunk_size) {
+  N_c <- length(q_true)
+  if (!has_loo || N_c < 2L || any(!is.finite(q_true)) || any(!is.finite(p_true))) {
+    return(c(elpd = NA_real_, kl = NA_real_))
+  }
+  tryCatch({
+    q_hat <- numeric(N_c)
+    p_hat <- numeric(N_c)
+    n_ch <- ceiling(N_c / chunk_size)
+    for (ci in seq_len(n_ch)) {
+      idx <- ((ci - 1L) * chunk_size + 1L):min(N_c, ci * chunk_size)
+      q_hat[idx] <- prob_q_fn(idx)
+      p_hat[idx] <- prob_p_fn(idx)
+    }
+    eps <- 1e-12
+    q_h <- pmin(pmax(q_hat, eps), 1 - eps)
+    p_h <- pmin(pmax(p_hat, eps), 1 - eps)
+    q_t <- pmin(pmax(q_true, eps), 1 - eps)
+    p_t <- pmin(pmax(p_true, eps), 1 - eps)
+    elpd_j <- sum(
+      q_t * log(q_h) + (1 - q_t) * log(1 - q_h) +
+        (1 - q_t) * (p_t * log(p_h) + (1 - p_t) * log(1 - p_h))
+    )
+    ceil_j <- sum(
+      q_t * log(q_t) + (1 - q_t) * log(1 - q_t) +
+        (1 - q_t) * (p_t * log(p_t) + (1 - p_t) * log(1 - p_t))
+    )
+    c(elpd = elpd_j, kl = (ceil_j - elpd_j) / N_c)
+  }, error = function(e) c(elpd = NA_real_, kl = NA_real_))
+}
+
 make_placeholder_df <- function(person_time_grid, model_name, time_elapsed_sec,
                                 uses_miss_items = FALSE, fits_discrim_corr = FALSE,
                                 n_miss_items_added = NA_integer_) {
-  person_time_grid %>%
+  out <- person_time_grid %>%
     mutate(
       model               = model_name,
       ideal_point         = NA_real_,
@@ -278,8 +432,35 @@ make_placeholder_df <- function(person_time_grid, model_name, time_elapsed_sec,
       cor_reg_discrim     = NA_real_,
       rmse_reg_discrim    = NA_real_,
       cor_abs_discrim     = NA_real_,
-      rmse_abs_discrim    = NA_real_
+      rmse_abs_discrim    = NA_real_,
+      n_obs_loo           = NA_integer_,
+      elpd_loo_obs        = NA_real_,
+      se_elpd_loo_obs     = NA_real_,
+      looic_obs           = NA_real_,
+      p_loo_obs           = NA_real_,
+      waic_obs            = NA_real_,
+      pareto_k_bad_obs    = NA_real_,
+      mean_elpd_obs       = NA_real_,
+      n_joint_loo         = NA_integer_,
+      elpd_loo_joint      = NA_real_,
+      se_elpd_loo_joint   = NA_real_,
+      looic_joint         = NA_real_,
+      p_loo_joint         = NA_real_,
+      waic_joint          = NA_real_,
+      pareto_k_bad_joint  = NA_real_,
+      mean_elpd_joint     = NA_real_,
+      elpd_loo_abs        = NA_real_,
+      looic_abs           = NA_real_,
+      mean_elpd_abs       = NA_real_,
+      oracle_elpd_obs     = NA_real_,
+      kl_div_obs          = NA_real_,
+      oracle_elpd_joint   = NA_real_,
+      kl_div_joint        = NA_real_,
+      loo_bias_obs        = NA_real_,
+      loo_bias_joint      = NA_real_
     )
+  attr(out, "loo_pointwise") <- list(obs = NULL, joint = NULL, abs = NULL)
+  out
 }
 
 # Compute sign-aligned item discrimination recovery metrics.
@@ -308,13 +489,19 @@ compute_discrim_metrics <- function(est_reg = NULL, true_reg = NULL,
   )
 }
 
-# Attach per-model scalar metadata (discrim recovery, discrim_rho, flags)
+# Attach per-model scalar metadata (discrim recovery, discrim_rho, LOO, flags)
 attach_model_meta <- function(df, true_ideal, uses_miss_items, fits_discrim_corr,
                               n_miss_items_added = NA_integer_,
                               est_reg = NULL, true_reg = NULL,
                               est_abs = NULL, true_abs = NULL,
                               rho_est = NA_real_, rho_lo = NA_real_, rho_hi = NA_real_,
-                              true_rho = NA_real_) {
+                              true_rho = NA_real_,
+                              loo_obs = NULL, loo_joint = NULL, loo_abs = NULL,
+                              oracle_res = NULL) {
+  if (is.null(loo_obs))    loo_obs    <- empty_loo_summary()
+  if (is.null(loo_joint))  loo_joint  <- empty_loo_summary()
+  if (is.null(loo_abs))    loo_abs    <- empty_loo_summary()
+  if (is.null(oracle_res)) oracle_res <- empty_oracle_summary()
   merged <- left_join(df, true_ideal %>% dplyr::select(person_id, time_id, true_ideal_point),
                       by = c("person_id", "time_id"))
   ideal_sign <- 1
@@ -328,7 +515,7 @@ attach_model_meta <- function(df, true_ideal, uses_miss_items, fits_discrim_corr
   } else {
     NA_real_
   }
-  df %>%
+  out <- df %>%
     mutate(
       uses_miss_items      = uses_miss_items,
       fits_discrim_corr    = fits_discrim_corr,
@@ -341,8 +528,39 @@ attach_model_meta <- function(df, true_ideal, uses_miss_items, fits_discrim_corr
       cor_reg_discrim      = dm$cor_reg_discrim,
       rmse_reg_discrim     = dm$rmse_reg_discrim,
       cor_abs_discrim      = dm$cor_abs_discrim,
-      rmse_abs_discrim     = dm$rmse_abs_discrim
+      rmse_abs_discrim     = dm$rmse_abs_discrim,
+      n_obs_loo            = loo_obs$n,
+      elpd_loo_obs         = loo_obs$elpd_loo,
+      se_elpd_loo_obs      = loo_obs$se_elpd_loo,
+      looic_obs            = loo_obs$looic,
+      p_loo_obs            = loo_obs$p_loo,
+      waic_obs             = loo_obs$waic,
+      pareto_k_bad_obs     = loo_obs$pareto_k_bad,
+      mean_elpd_obs        = loo_obs$mean_elpd,
+      n_joint_loo          = loo_joint$n,
+      elpd_loo_joint       = loo_joint$elpd_loo,
+      se_elpd_loo_joint    = loo_joint$se_elpd_loo,
+      looic_joint          = loo_joint$looic,
+      p_loo_joint          = loo_joint$p_loo,
+      waic_joint           = loo_joint$waic,
+      pareto_k_bad_joint   = loo_joint$pareto_k_bad,
+      mean_elpd_joint      = loo_joint$mean_elpd,
+      elpd_loo_abs         = loo_abs$elpd_loo,
+      looic_abs            = loo_abs$looic,
+      mean_elpd_abs        = loo_abs$mean_elpd,
+      oracle_elpd_obs      = oracle_res$oracle_elpd_obs,
+      kl_div_obs           = oracle_res$kl_div_obs,
+      oracle_elpd_joint    = oracle_res$oracle_elpd_joint,
+      kl_div_joint         = oracle_res$kl_div_joint,
+      loo_bias_obs         = loo_obs$elpd_loo - oracle_res$oracle_elpd_obs,
+      loo_bias_joint       = loo_joint$elpd_loo - oracle_res$oracle_elpd_joint
     )
+  attr(out, "loo_pointwise") <- list(
+    obs   = loo_obs$elpd_i,
+    joint = loo_joint$elpd_i,
+    abs   = loo_abs$elpd_i
+  )
+  out
 }
 
 # --- Estimator 1: MCMCpack::MCMCdynamicIRT1d ---------------------------------
@@ -351,7 +569,8 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
                                theta_start, const_list, time_sd_eff,
                                has_na, task_seed,
                                true_ideal, true_reg, true_abs,
-                               person_time_grid) {
+                               person_time_grid,
+                               loo_obs_df = NULL, loo_joint_df = NULL) {
   message(sprintf("  Running %s (%d x %d)", model_name, nrow(mat), ncol(mat)))
   t0 <- Sys.time()
   beta_start <- if (has_na) 0 else NA
@@ -437,12 +656,107 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
     }
   }
 
+  # Exact PSIS-LOO & WAIC (cMCMCdynamicIRT1d.cc: z* = -alpha + beta * theta + eps)
+  loo_obs    <- empty_loo_summary()
+  loo_joint  <- empty_loo_summary()
+  loo_abs    <- empty_loo_summary()
+  oracle_res <- empty_oracle_summary()
+  if (has_loo && !is.null(loo_obs_df) && nrow(loo_obs_df) > 1L) {
+    S_mc   <- nrow(fit_mat)
+    ch_mc  <- rep(1L, S_mc)
+    cn_mc  <- colnames(fit_mat)
+
+    th_obs_col <- match(paste0("theta.person_", loo_obs_df$person_idx, ".t", loo_obs_df$time_idx), cn_mc)
+    al_obs_col <- match(paste0("alpha.item_", loo_obs_df$item_idx), cn_mc)
+    bt_obs_col <- match(paste0("beta.item_", loo_obs_df$item_idx), cn_mc)
+    if (!any(is.na(th_obs_col)) && !any(is.na(al_obs_col)) && !any(is.na(bt_obs_col))) {
+      y_obs_v <- loo_obs_df$vote_01
+      loo_obs <- compute_loo_chunked(
+        N_cells = nrow(loo_obs_df), chain_id = ch_mc,
+        ll_fn = function(k) {
+          eta <- fit_mat[, bt_obs_col[k], drop = FALSE] * fit_mat[, th_obs_col[k], drop = FALSE] -
+            fit_mat[, al_obs_col[k], drop = FALSE]
+          sgn <- matrix(2 * y_obs_v[k] - 1, nrow = S_mc, ncol = length(k), byrow = TRUE)
+          pnorm(sgn * eta, log.p = TRUE)
+        }
+      )
+      o_obs <- compute_oracle_obs(
+        p_true = loo_obs_df$p_true,
+        prob_fn = function(k) {
+          eta <- fit_mat[, bt_obs_col[k], drop = FALSE] * fit_mat[, th_obs_col[k], drop = FALSE] -
+            fit_mat[, al_obs_col[k], drop = FALSE]
+          colMeans(pnorm(eta))
+        }
+      )
+      oracle_res$oracle_elpd_obs <- unname(o_obs["elpd"])
+      oracle_res$kl_div_obs      <- unname(o_obs["kl"])
+    }
+
+    if (uses_miss_items && !is.null(loo_joint_df) && nrow(loo_joint_df) > 1L) {
+      th_j_col <- match(paste0("theta.person_", loo_joint_df$person_idx, ".t", loo_joint_df$time_idx), cn_mc)
+      al_o_col <- match(paste0("alpha.item_", loo_joint_df$item_idx), cn_mc)
+      bt_o_col <- match(paste0("beta.item_", loo_joint_df$item_idx), cn_mc)
+      al_a_col <- match(paste0("alpha.miss_", loo_joint_df$item_idx), cn_mc)
+      bt_a_col <- match(paste0("beta.miss_", loo_joint_df$item_idx), cn_mc)
+      if (!any(is.na(th_j_col)) && !any(is.na(al_o_col)) && !any(is.na(bt_o_col)) &&
+          !any(is.na(al_a_col)) && !any(is.na(bt_a_col))) {
+        m_j_v <- loo_joint_df$is_absent
+        y_j_v <- loo_joint_df$vote_01
+        loo_abs <- compute_loo_chunked(
+          N_cells = nrow(loo_joint_df), chain_id = ch_mc,
+          ll_fn = function(k) {
+            eta_a <- fit_mat[, bt_a_col[k], drop = FALSE] * fit_mat[, th_j_col[k], drop = FALSE] -
+              fit_mat[, al_a_col[k], drop = FALSE]
+            sgn_a <- matrix(2 * m_j_v[k] - 1, nrow = S_mc, ncol = length(k), byrow = TRUE)
+            pnorm(sgn_a * eta_a, log.p = TRUE)
+          }
+        )
+        loo_joint <- compute_loo_chunked(
+          N_cells = nrow(loo_joint_df), chain_id = ch_mc,
+          ll_fn = function(k) {
+            eta_a <- fit_mat[, bt_a_col[k], drop = FALSE] * fit_mat[, th_j_col[k], drop = FALSE] -
+              fit_mat[, al_a_col[k], drop = FALSE]
+            sgn_a <- matrix(2 * m_j_v[k] - 1, nrow = S_mc, ncol = length(k), byrow = TRUE)
+            ll <- pnorm(sgn_a * eta_a, log.p = TRUE)
+            obs_loc <- which(m_j_v[k] == 0L)
+            if (length(obs_loc) > 0L) {
+              kk <- k[obs_loc]
+              eta_o <- fit_mat[, bt_o_col[kk], drop = FALSE] * fit_mat[, th_j_col[kk], drop = FALSE] -
+                fit_mat[, al_o_col[kk], drop = FALSE]
+              sgn_o <- matrix(2 * y_j_v[kk] - 1, nrow = S_mc, ncol = length(obs_loc), byrow = TRUE)
+              ll[, obs_loc] <- ll[, obs_loc] + pnorm(sgn_o * eta_o, log.p = TRUE)
+            }
+            ll
+          }
+        )
+        o_jnt <- compute_oracle_joint(
+          q_true = loo_joint_df$q_true,
+          p_true = loo_joint_df$p_true,
+          prob_q_fn = function(k) {
+            eta_a <- fit_mat[, bt_a_col[k], drop = FALSE] * fit_mat[, th_j_col[k], drop = FALSE] -
+              fit_mat[, al_a_col[k], drop = FALSE]
+            colMeans(pnorm(eta_a))
+          },
+          prob_p_fn = function(k) {
+            eta_o <- fit_mat[, bt_o_col[k], drop = FALSE] * fit_mat[, th_j_col[k], drop = FALSE] -
+              fit_mat[, al_o_col[k], drop = FALSE]
+            colMeans(pnorm(eta_o))
+          }
+        )
+        oracle_res$oracle_elpd_joint <- unname(o_jnt["elpd"])
+        oracle_res$kl_div_joint      <- unname(o_jnt["kl"])
+      }
+    }
+  }
+
   attach_model_meta(
     ip_df, true_ideal = true_ideal,
     uses_miss_items = uses_miss_items, fits_discrim_corr = FALSE,
     n_miss_items_added = n_miss_added,
     est_reg = est_reg, true_reg = true_reg_use,
-    est_abs = est_abs, true_abs = true_abs_use
+    est_abs = est_abs, true_abs = true_abs_use,
+    loo_obs = loo_obs, loo_joint = loo_joint, loo_abs = loo_abs,
+    oracle_res = oracle_res
   )
 }
 
@@ -452,7 +766,8 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
                                 spline_degree, gp_alpha_use,
                                 high_ids, low_ids, task_seed,
                                 true_ideal, true_reg, true_abs,
-                                person_time_grid) {
+                                person_time_grid,
+                                loo_obs_df = NULL, loo_joint_df = NULL) {
   message(sprintf("  Running %s (method=%s, discrim_corr=%s)",
                   model_name, use_method, discrim_corr_flag))
   t0 <- Sys.time()
@@ -549,21 +864,149 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
     }
   }
 
-  # Vectorized extraction of item discriminations (fast, matches item order 1..J)
-  item_levels <- as.integer(as.character(levels(fit@score_data@score_matrix$item_id)))
-  est_reg <- tryCatch({
-    dm <- posterior::as_draws_matrix(fit@stan_samples$draws("sigma_reg_free"))
-    meds <- apply(dm, 2, median, na.rm = TRUE)
-    meds[order(item_levels)]
-  }, error = function(e) NULL)
-
-  est_abs <- if (missingness) {
-    tryCatch({
-      dm <- posterior::as_draws_matrix(fit@stan_samples$draws("sigma_abs_free"))
-      meds <- apply(dm, 2, median, na.rm = TRUE)
-      meds[order(item_levels)]
-    }, error = function(e) NULL)
+  # Vectorized extraction of item discriminations & intercepts
+  sm_is       <- fit@score_data@score_matrix
+  item_levels <- as.integer(as.character(levels(sm_is$item_id)))
+  sg_mat <- tryCatch(
+    as.matrix(posterior::as_draws_matrix(fit@stan_samples$draws("sigma_reg_full"))),
+    error = function(e) tryCatch(
+      as.matrix(posterior::as_draws_matrix(fit@stan_samples$draws("sigma_reg_free"))),
+      error = function(e2) NULL
+    )
+  )
+  bi_mat <- tryCatch(
+    as.matrix(posterior::as_draws_matrix(fit@stan_samples$draws("B_int_free"))),
+    error = function(e) NULL
+  )
+  sa_mat <- if (missingness) {
+    tryCatch(
+      as.matrix(posterior::as_draws_matrix(fit@stan_samples$draws("sigma_abs_free"))),
+      error = function(e) NULL
+    )
   } else NULL
+  ai_mat <- if (missingness) {
+    tryCatch(
+      as.matrix(posterior::as_draws_matrix(fit@stan_samples$draws("A_int_free"))),
+      error = function(e) NULL
+    )
+  } else NULL
+
+  est_reg <- if (!is.null(sg_mat)) apply(sg_mat, 2, median, na.rm = TRUE)[order(item_levels)] else NULL
+  est_abs <- if (!is.null(sa_mat)) apply(sa_mat, 2, median, na.rm = TRUE)[order(item_levels)] else NULL
+
+  # Exact PSIS-LOO & WAIC aligned to canonical loo_obs_df and loo_joint_df
+  loo_obs    <- empty_loo_summary()
+  loo_joint  <- empty_loo_summary()
+  loo_abs    <- empty_loo_summary()
+  oracle_res <- empty_oracle_summary()
+  if (has_loo && !is.null(sg_mat) && !is.null(bi_mat) && !is.null(loo_obs_df) && nrow(loo_obs_df) > 1L) {
+    tv_mat <- tryCatch(as.matrix(fit@time_varying), error = function(e) NULL)
+    if (!is.null(tv_mat) && nrow(tv_mat) == nrow(sg_mat)) {
+      S_is   <- nrow(tv_mat)
+      td_is  <- fit@this_data
+      T_is   <- td_is$`T`
+      P_is   <- td_is$num_legis
+      t_tv   <- as.integer(sub("^L_tp1\\[([0-9]+),.*$", "\\1", colnames(tv_mat)))
+      p_tv   <- as.integer(sub("^L_tp1\\[[0-9]+,([0-9]+)\\]$", "\\1", colnames(tv_mat)))
+
+      if (!any(is.na(t_tv)) && !any(is.na(p_tv))) {
+        lt_mat <- matrix(NA_real_, nrow = S_is, ncol = P_is * T_is)
+        lt_mat[, (p_tv - 1L) * T_is + t_tv] <- tv_mat
+
+        ch_is <- if (use_method == "mcmc") {
+          n_ch_eff <- max(1L, as.integer(n_chains))
+          if (S_is %% n_ch_eff == 0L) rep(seq_len(n_ch_eff), each = as.integer(S_is / n_ch_eff)) else rep(1L, S_is)
+        } else {
+          NULL
+        }
+        p_lvls <- levels(sm_is$person_id)
+        i_lvls <- levels(sm_is$item_id)
+        t_lvls <- levels(factor(sm_is$time_id))
+
+        p_obs <- match(as.character(loo_obs_df$person_idx), p_lvls)
+        j_obs <- match(as.character(loo_obs_df$item_idx), i_lvls)
+        t_obs <- match(as.character(loo_obs_df$time_idx), t_lvls)
+        if (!any(is.na(p_obs)) && !any(is.na(j_obs)) && !any(is.na(t_obs))) {
+          cs_obs  <- (p_obs - 1L) * T_is + t_obs
+          y_obs_v <- loo_obs_df$vote_01
+          loo_obs <- compute_loo_chunked(
+            N_cells = nrow(loo_obs_df), chain_id = ch_is,
+            ll_fn = function(k) {
+              eta <- lt_mat[, cs_obs[k], drop = FALSE] * sg_mat[, j_obs[k], drop = FALSE] -
+                bi_mat[, j_obs[k], drop = FALSE]
+              sgn <- matrix(2 * y_obs_v[k] - 1, nrow = S_is, ncol = length(k), byrow = TRUE)
+              plogis(sgn * eta, log.p = TRUE)
+            }
+          )
+          o_obs <- compute_oracle_obs(
+            p_true = loo_obs_df$p_true,
+            prob_fn = function(k) {
+              eta <- lt_mat[, cs_obs[k], drop = FALSE] * sg_mat[, j_obs[k], drop = FALSE] -
+                bi_mat[, j_obs[k], drop = FALSE]
+              colMeans(plogis(eta))
+            }
+          )
+          oracle_res$oracle_elpd_obs <- unname(o_obs["elpd"])
+          oracle_res$kl_div_obs      <- unname(o_obs["kl"])
+        }
+
+        if (missingness && !is.null(sa_mat) && !is.null(ai_mat) &&
+            !is.null(loo_joint_df) && nrow(loo_joint_df) > 1L) {
+          p_j <- match(as.character(loo_joint_df$person_idx), p_lvls)
+          j_j <- match(as.character(loo_joint_df$item_idx), i_lvls)
+          t_j <- match(as.character(loo_joint_df$time_idx), t_lvls)
+          if (!any(is.na(p_j)) && !any(is.na(j_j)) && !any(is.na(t_j))) {
+            cs_j  <- (p_j - 1L) * T_is + t_j
+            m_j_v <- loo_joint_df$is_absent
+            y_j_v <- loo_joint_df$vote_01
+            loo_abs <- compute_loo_chunked(
+              N_cells = nrow(loo_joint_df), chain_id = ch_is,
+              ll_fn = function(k) {
+                eta_a <- lt_mat[, cs_j[k], drop = FALSE] * sa_mat[, j_j[k], drop = FALSE] -
+                  ai_mat[, j_j[k], drop = FALSE]
+                sgn_a <- matrix(2 * m_j_v[k] - 1, nrow = S_is, ncol = length(k), byrow = TRUE)
+                plogis(sgn_a * eta_a, log.p = TRUE)
+              }
+            )
+            loo_joint <- compute_loo_chunked(
+              N_cells = nrow(loo_joint_df), chain_id = ch_is,
+              ll_fn = function(k) {
+                eta_a <- lt_mat[, cs_j[k], drop = FALSE] * sa_mat[, j_j[k], drop = FALSE] -
+                  ai_mat[, j_j[k], drop = FALSE]
+                sgn_a <- matrix(2 * m_j_v[k] - 1, nrow = S_is, ncol = length(k), byrow = TRUE)
+                ll <- plogis(sgn_a * eta_a, log.p = TRUE)
+                obs_loc <- which(m_j_v[k] == 0L)
+                if (length(obs_loc) > 0L) {
+                  kk <- k[obs_loc]
+                  eta_o <- lt_mat[, cs_j[kk], drop = FALSE] * sg_mat[, j_j[kk], drop = FALSE] -
+                    bi_mat[, j_j[kk], drop = FALSE]
+                  sgn_o <- matrix(2 * y_j_v[kk] - 1, nrow = S_is, ncol = length(obs_loc), byrow = TRUE)
+                  ll[, obs_loc] <- ll[, obs_loc] + plogis(sgn_o * eta_o, log.p = TRUE)
+                }
+                ll
+              }
+            )
+            o_jnt <- compute_oracle_joint(
+              q_true = loo_joint_df$q_true,
+              p_true = loo_joint_df$p_true,
+              prob_q_fn = function(k) {
+                eta_a <- lt_mat[, cs_j[k], drop = FALSE] * sa_mat[, j_j[k], drop = FALSE] -
+                  ai_mat[, j_j[k], drop = FALSE]
+                colMeans(plogis(eta_a))
+              },
+              prob_p_fn = function(k) {
+                eta_o <- lt_mat[, cs_j[k], drop = FALSE] * sg_mat[, j_j[k], drop = FALSE] -
+                  bi_mat[, j_j[k], drop = FALSE]
+                colMeans(plogis(eta_o))
+              }
+            )
+            oracle_res$oracle_elpd_joint <- unname(o_jnt["elpd"])
+            oracle_res$kl_div_joint      <- unname(o_jnt["kl"])
+          }
+        }
+      }
+    }
+  }
 
   attach_model_meta(
     ip_df, true_ideal = true_ideal,
@@ -572,7 +1015,9 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
     est_reg = est_reg, true_reg = true_reg,
     est_abs = est_abs, true_abs = if (missingness) true_abs else NULL,
     rho_est = rho_est, rho_lo = rho_lo, rho_hi = rho_hi,
-    true_rho = if (discrim_corr_flag) true_discrim_corr else NA_real_
+    true_rho = if (discrim_corr_flag) true_discrim_corr else NA_real_,
+    loo_obs = loo_obs, loo_joint = loo_joint, loo_abs = loo_abs,
+    oracle_res = oracle_res
   )
 }
 
@@ -583,7 +1028,8 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
                             obs_col_idx, obs_item_ids,
                             miss_col_idx = integer(0), miss_item_ids = integer(0),
                             true_ideal, true_reg, true_abs,
-                            person_time_grid) {
+                            person_time_grid,
+                            loo_obs_df = NULL, loo_joint_df = NULL) {
   N <- nrow(rc_matrix)
   J <- ncol(rc_matrix)
   message(sprintf("  Running %s (%d x %d, B=%d bootstrap)", model_name, N, J, n_boot))
@@ -768,12 +1214,113 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
   est_abs <- if (uses_miss_items && length(miss_col_idx) > 0) beta_hat[miss_col_idx] else NULL
   true_abs_use <- if (uses_miss_items && length(miss_col_idx) > 0) true_abs[miss_item_ids] else NULL
 
+  # Variational PSIS-LOO & WAIC from emIRT Gaussian variational posterior
+  # (dynIRT likelihood: Phi(beta_j * x_{i,t(j)} + alpha_j))
+  loo_obs    <- empty_loo_summary()
+  loo_joint  <- empty_loo_summary()
+  loo_abs    <- empty_loo_summary()
+  oracle_res <- empty_oracle_summary()
+  if (has_loo && !is.null(em_fit$vars$x) && !is.null(em_fit$vars$alpha) &&
+      !is.null(em_fit$vars$beta) && !is.null(loo_obs_df) && nrow(loo_obs_df) > 1L) {
+    S_em   <- emirt_loo_draws
+    x_m    <- as.numeric(x_hat)
+    x_sd   <- sqrt(pmax(as.numeric(em_fit$vars$x), 1e-10))
+    a_m    <- as.numeric(alpha_hat)
+    a_sd   <- sqrt(pmax(as.numeric(em_fit$vars$alpha), 1e-10))
+    b_m    <- as.numeric(beta_hat)
+    b_sd   <- sqrt(pmax(as.numeric(em_fit$vars$beta), 1e-10))
+    x_dr   <- matrix(rnorm(S_em * length(x_m), mean = rep(x_m, each = S_em), sd = rep(x_sd, each = S_em)), nrow = S_em)
+    a_dr   <- matrix(rnorm(S_em * J, mean = rep(a_m, each = S_em), sd = rep(a_sd, each = S_em)), nrow = S_em)
+    b_dr   <- matrix(rnorm(S_em * J, mean = rep(b_m, each = S_em), sd = rep(b_sd, each = S_em)), nrow = S_em)
+
+    obs_j_pos <- obs_col_idx[match(loo_obs_df$item_idx, obs_item_ids)]
+    xt_obs    <- (loo_obs_df$time_idx - 1L) * N + loo_obs_df$person_idx
+    if (!any(is.na(obs_j_pos))) {
+      y_obs_v <- loo_obs_df$vote_01
+      loo_obs <- compute_loo_chunked(
+        N_cells = nrow(loo_obs_df), chain_id = NULL,
+        ll_fn = function(k) {
+          eta <- b_dr[, obs_j_pos[k], drop = FALSE] * x_dr[, xt_obs[k], drop = FALSE] +
+            a_dr[, obs_j_pos[k], drop = FALSE]
+          sgn <- matrix(2 * y_obs_v[k] - 1, nrow = S_em, ncol = length(k), byrow = TRUE)
+          pnorm(sgn * eta, log.p = TRUE)
+        }
+      )
+      o_obs <- compute_oracle_obs(
+        p_true = loo_obs_df$p_true,
+        prob_fn = function(k) {
+          eta <- b_dr[, obs_j_pos[k], drop = FALSE] * x_dr[, xt_obs[k], drop = FALSE] +
+            a_dr[, obs_j_pos[k], drop = FALSE]
+          colMeans(pnorm(eta))
+        }
+      )
+      oracle_res$oracle_elpd_obs <- unname(o_obs["elpd"])
+      oracle_res$kl_div_obs      <- unname(o_obs["kl"])
+    }
+
+    if (uses_miss_items && length(miss_col_idx) > 0L &&
+        !is.null(loo_joint_df) && nrow(loo_joint_df) > 1L) {
+      j_o_pos <- obs_col_idx[match(loo_joint_df$item_idx, obs_item_ids)]
+      j_a_pos <- miss_col_idx[match(loo_joint_df$item_idx, miss_item_ids)]
+      xt_j    <- (loo_joint_df$time_idx - 1L) * N + loo_joint_df$person_idx
+      if (!any(is.na(j_o_pos)) && !any(is.na(j_a_pos))) {
+        m_j_v <- loo_joint_df$is_absent
+        y_j_v <- loo_joint_df$vote_01
+        loo_abs <- compute_loo_chunked(
+          N_cells = nrow(loo_joint_df), chain_id = NULL,
+          ll_fn = function(k) {
+            eta_a <- b_dr[, j_a_pos[k], drop = FALSE] * x_dr[, xt_j[k], drop = FALSE] +
+              a_dr[, j_a_pos[k], drop = FALSE]
+            sgn_a <- matrix(2 * m_j_v[k] - 1, nrow = S_em, ncol = length(k), byrow = TRUE)
+            pnorm(sgn_a * eta_a, log.p = TRUE)
+          }
+        )
+        loo_joint <- compute_loo_chunked(
+          N_cells = nrow(loo_joint_df), chain_id = NULL,
+          ll_fn = function(k) {
+            eta_a <- b_dr[, j_a_pos[k], drop = FALSE] * x_dr[, xt_j[k], drop = FALSE] +
+              a_dr[, j_a_pos[k], drop = FALSE]
+            sgn_a <- matrix(2 * m_j_v[k] - 1, nrow = S_em, ncol = length(k), byrow = TRUE)
+            ll <- pnorm(sgn_a * eta_a, log.p = TRUE)
+            obs_loc <- which(m_j_v[k] == 0L)
+            if (length(obs_loc) > 0L) {
+              kk <- k[obs_loc]
+              eta_o <- b_dr[, j_o_pos[kk], drop = FALSE] * x_dr[, xt_j[kk], drop = FALSE] +
+                a_dr[, j_o_pos[kk], drop = FALSE]
+              sgn_o <- matrix(2 * y_j_v[kk] - 1, nrow = S_em, ncol = length(obs_loc), byrow = TRUE)
+              ll[, obs_loc] <- ll[, obs_loc] + pnorm(sgn_o * eta_o, log.p = TRUE)
+            }
+            ll
+          }
+        )
+        o_jnt <- compute_oracle_joint(
+          q_true = loo_joint_df$q_true,
+          p_true = loo_joint_df$p_true,
+          prob_q_fn = function(k) {
+            eta_a <- b_dr[, j_a_pos[k], drop = FALSE] * x_dr[, xt_j[k], drop = FALSE] +
+              a_dr[, j_a_pos[k], drop = FALSE]
+            colMeans(pnorm(eta_a))
+          },
+          prob_p_fn = function(k) {
+            eta_o <- b_dr[, j_o_pos[k], drop = FALSE] * x_dr[, xt_j[k], drop = FALSE] +
+              a_dr[, j_o_pos[k], drop = FALSE]
+            colMeans(pnorm(eta_o))
+          }
+        )
+        oracle_res$oracle_elpd_joint <- unname(o_jnt["elpd"])
+        oracle_res$kl_div_joint      <- unname(o_jnt["kl"])
+      }
+    }
+  }
+
   attach_model_meta(
     bootstrap_long, true_ideal = true_ideal,
     uses_miss_items = uses_miss_items, fits_discrim_corr = FALSE,
     n_miss_items_added = n_miss_added,
     est_reg = est_reg, true_reg = true_reg_use,
-    est_abs = est_abs, true_abs = true_abs_use
+    est_abs = est_abs, true_abs = true_abs_use,
+    loo_obs = loo_obs, loo_joint = loo_joint, loo_abs = loo_abs,
+    oracle_res = oracle_res
   )
 }
 
@@ -899,6 +1446,39 @@ simulate_task <- function(task_id) {
   }
   n_miss_added <- length(keep_miss_cols)
 
+  # Canonical observation tables for exact 1-to-1 aligned PSIS-LOO & Oracle ELPD:
+  #   - loo_obs_df:   all observed votes (shared across ALL estimators)
+  #   - loo_joint_df: all cells on shared non-constant-missingness items
+  #                   (shared across idealstan*, pathfinder*, laplace*, *_miss)
+  true_person_mat <- sim_data@simul_data$true_person
+  true_reg_diff   <- as.numeric(sim_data@simul_data$reg_diff)
+  true_abs_diff   <- if (missingness) as.numeric(sim_data@simul_data$absence_diff) else rep(NA_real_, J)
+
+  loo_obs_df <- score_df %>%
+    dplyr::filter(!is.na(vote_01)) %>%
+    arrange(item_idx, person_idx) %>%
+    mutate(
+      p_true = plogis(true_reg_discrim[item_idx] * true_person_mat[cbind(person_idx, time_idx)] -
+                        true_reg_diff[item_idx])
+    ) %>%
+    dplyr::select(person_idx, item_idx, time_idx, vote_01, p_true)
+
+  loo_joint_df <- if (missingness) {
+    joint_items <- if (include_miss_items && length(keep_miss_cols) > 0L) keep_miss_cols else seq_len(J)
+    score_df %>%
+      dplyr::filter(item_idx %in% joint_items) %>%
+      arrange(item_idx, person_idx) %>%
+      mutate(
+        p_true = plogis(true_reg_discrim[item_idx] * true_person_mat[cbind(person_idx, time_idx)] -
+                          true_reg_diff[item_idx]),
+        q_true = plogis(true_abs_discrim[item_idx] * true_person_mat[cbind(person_idx, time_idx)] -
+                          true_abs_diff[item_idx])
+      ) %>%
+      dplyr::select(person_idx, item_idx, time_idx, is_absent, vote_01, p_true, q_true)
+  } else {
+    NULL
+  }
+
   model_results <- list()
 
   # ----------------------------------------------------------------------------
@@ -928,7 +1508,9 @@ simulate_task <- function(task_id) {
       true_ideal       = true_ideal,
       true_reg         = true_reg_discrim,
       true_abs         = true_abs_discrim,
-      person_time_grid = person_time_grid
+      person_time_grid = person_time_grid,
+      loo_obs_df       = loo_obs_df,
+      loo_joint_df     = NULL
     )
 
     # 2. Doubled MCMCpack (+ missingness indicator items: 1 = absent, 0 = present)
@@ -951,7 +1533,9 @@ simulate_task <- function(task_id) {
         true_ideal       = true_ideal,
         true_reg         = true_reg_discrim,
         true_abs         = true_abs_discrim,
-        person_time_grid = person_time_grid
+        person_time_grid = person_time_grid,
+        loo_obs_df       = loo_obs_df,
+        loo_joint_df     = loo_joint_df
       )
     }
   }
@@ -982,11 +1566,11 @@ simulate_task <- function(task_id) {
     low_ids  <- arrange(item_time_ids, discrim)       %>% dplyr::slice(seq_len(num_ids))
 
     model_type_is <- if (missingness) 2L else 1L
-    time_process_ideal <- case_match(
+    time_process_ideal <- switch(
       time_process,
-      "random" ~ "random_walk",
-      "AR"     ~ "AR1",
-      .default = time_process
+      random = "random_walk",
+      AR     = "AR1",
+      time_process
     )
 
     is_specs <- tribble(
@@ -1025,7 +1609,9 @@ simulate_task <- function(task_id) {
         true_ideal         = true_ideal,
         true_reg           = true_reg_discrim,
         true_abs           = true_abs_discrim,
-        person_time_grid   = person_time_grid
+        person_time_grid   = person_time_grid,
+        loo_obs_df         = loo_obs_df,
+        loo_joint_df       = loo_joint_df
       )
     }
   }
@@ -1049,23 +1635,25 @@ simulate_task <- function(task_id) {
     # 1. Observed-only emIRT (strictly sorted by session)
     ord_em_obs <- order(bs_obs_vec)
     model_results[["emIRT"]] <- fit_emirt_model(
-      rc_matrix       = rc_obs[, ord_em_obs, drop = FALSE],
-      bill_session    = matrix(bs_obs_vec[ord_em_obs], ncol = 1),
-      startlegis      = startlegis,
-      endlegis        = endlegis,
-      Tpts            = Tpts,
-      constraint_ids  = constraint_ids,
-      constraint_vals = constraint_vals,
-      time_sd_eff     = time_sd_eff,
-      model_name      = "emIRT",
-      uses_miss_items = FALSE,
-      n_miss_added    = NA_integer_,
-      obs_col_idx     = seq_len(J),
-      obs_item_ids    = ord_em_obs,
-      true_ideal      = true_ideal,
-      true_reg        = true_reg_discrim,
-      true_abs        = true_abs_discrim,
-      person_time_grid = person_time_grid
+      rc_matrix        = rc_obs[, ord_em_obs, drop = FALSE],
+      bill_session     = matrix(bs_obs_vec[ord_em_obs], ncol = 1),
+      startlegis       = startlegis,
+      endlegis         = endlegis,
+      Tpts             = Tpts,
+      constraint_ids   = constraint_ids,
+      constraint_vals  = constraint_vals,
+      time_sd_eff      = time_sd_eff,
+      model_name       = "emIRT",
+      uses_miss_items  = FALSE,
+      n_miss_added     = NA_integer_,
+      obs_col_idx      = seq_len(J),
+      obs_item_ids     = ord_em_obs,
+      true_ideal       = true_ideal,
+      true_reg         = true_reg_discrim,
+      true_abs         = true_abs_discrim,
+      person_time_grid = person_time_grid,
+      loo_obs_df       = loo_obs_df,
+      loo_joint_df     = NULL
     )
 
     # 2. Doubled emIRT (+ missingness indicator items: +1 = absent, -1 = present)
@@ -1084,33 +1672,114 @@ simulate_task <- function(task_id) {
       miss_item_ids <- as.integer(sub("^miss_", "", col_nms[miss_col_idx]))
 
       model_results[["emIRT_miss"]] <- fit_emirt_model(
-        rc_matrix       = rc_dbl_ord,
-        bill_session    = bs_dbl_ord,
-        startlegis      = startlegis,
-        endlegis        = endlegis,
-        Tpts            = Tpts,
-        constraint_ids  = constraint_ids,
-        constraint_vals = constraint_vals,
-        time_sd_eff     = time_sd_eff,
-        model_name      = "emIRT_miss",
-        uses_miss_items = TRUE,
-        n_miss_added    = n_miss_added,
-        obs_col_idx     = obs_col_idx,
-        obs_item_ids    = obs_item_ids,
-        miss_col_idx    = miss_col_idx,
-        miss_item_ids   = miss_item_ids,
-        true_ideal      = true_ideal,
-        true_reg        = true_reg_discrim,
-        true_abs        = true_abs_discrim,
-        person_time_grid = person_time_grid
+        rc_matrix        = rc_dbl_ord,
+        bill_session     = bs_dbl_ord,
+        startlegis       = startlegis,
+        endlegis         = endlegis,
+        Tpts             = Tpts,
+        constraint_ids   = constraint_ids,
+        constraint_vals  = constraint_vals,
+        time_sd_eff      = time_sd_eff,
+        model_name       = "emIRT_miss",
+        uses_miss_items  = TRUE,
+        n_miss_added     = n_miss_added,
+        obs_col_idx      = obs_col_idx,
+        obs_item_ids     = obs_item_ids,
+        miss_col_idx     = miss_col_idx,
+        miss_item_ids    = miss_item_ids,
+        true_ideal       = true_ideal,
+        true_reg         = true_reg_discrim,
+        true_abs         = true_abs_discrim,
+        person_time_grid = person_time_grid,
+        loo_obs_df       = loo_obs_df,
+        loo_joint_df     = loo_joint_df
       )
     }
   }
 
   # ----------------------------------------------------------------------------
-  # D. Combine estimates, merge truth, and run downstream regression
+  # D. Compute exact paired within-replication PSIS-LOO comparisons
+  # ----------------------------------------------------------------------------
+  pw_map <- lapply(model_results, function(df) attr(df, "loo_pointwise"))
+  # Strip temporary pointwise attributes before binding so saved RDS stays compact
+  for (mn in names(model_results)) {
+    attr(model_results[[mn]], "loo_pointwise") <- NULL
+  }
+
+  ref_is_obs   <- if ("idealstan" %in% names(pw_map)) pw_map[["idealstan"]]$obs else NULL
+  ref_is_joint <- if ("idealstan" %in% names(pw_map)) pw_map[["idealstan"]]$joint else NULL
+  ref_is_abs   <- if ("idealstan" %in% names(pw_map)) pw_map[["idealstan"]]$abs else NULL
+
+  elpd_obs_vec <- vapply(names(model_results), function(mn) {
+    v <- model_results[[mn]]$elpd_loo_obs[1]
+    if (length(v) == 1L && is.finite(v)) v else NA_real_
+  }, numeric(1))
+  elpd_joint_vec <- vapply(names(model_results), function(mn) {
+    v <- model_results[[mn]]$elpd_loo_joint[1]
+    if (length(v) == 1L && is.finite(v)) v else NA_real_
+  }, numeric(1))
+
+  rank_obs_vec   <- rep(NA_real_, length(elpd_obs_vec))
+  names(rank_obs_vec) <- names(elpd_obs_vec)
+  if (any(is.finite(elpd_obs_vec))) {
+    ok_r <- is.finite(elpd_obs_vec)
+    rank_obs_vec[ok_r] <- rank(-elpd_obs_vec[ok_r], ties.method = "average")
+  }
+  rank_joint_vec <- rep(NA_real_, length(elpd_joint_vec))
+  names(rank_joint_vec) <- names(elpd_joint_vec)
+  if (any(is.finite(elpd_joint_vec))) {
+    ok_rj <- is.finite(elpd_joint_vec)
+    rank_joint_vec[ok_rj] <- rank(-elpd_joint_vec[ok_rj], ties.method = "average")
+  }
+
+  paired_loo_tbl <- bind_rows(lapply(names(model_results), function(mn) {
+    pw <- pw_map[[mn]]
+    d_obs_is   <- paired_elpd_diff(pw$obs,   ref_is_obs)
+    d_joint_is <- paired_elpd_diff(pw$joint, ref_is_joint)
+    d_abs_is   <- paired_elpd_diff(pw$abs,   ref_is_abs)
+
+    # Matched corr vs indep pair (e.g. idealstan_corr - idealstan)
+    base_corr <- sub("_corr$", "", mn)
+    d_corr_obs   <- c(diff = NA_real_, se = NA_real_)
+    d_corr_joint <- c(diff = NA_real_, se = NA_real_)
+    if (grepl("_corr$", mn) && base_corr %in% names(pw_map)) {
+      d_corr_obs   <- paired_elpd_diff(pw$obs,   pw_map[[base_corr]]$obs)
+      d_corr_joint <- paired_elpd_diff(pw$joint, pw_map[[base_corr]]$joint)
+    }
+
+    # Matched +miss vs MAR pair (e.g. MCMCpack_miss - MCMCpack, emIRT_miss - emIRT)
+    base_miss <- sub("_miss$", "", mn)
+    d_miss_obs <- c(diff = NA_real_, se = NA_real_)
+    if (grepl("_miss$", mn) && base_miss %in% names(pw_map)) {
+      d_miss_obs <- paired_elpd_diff(pw$obs, pw_map[[base_miss]]$obs)
+    }
+
+    tibble(
+      model                         = mn,
+      elpd_diff_obs_vs_is           = unname(d_obs_is["diff"]),
+      se_diff_obs_vs_is             = unname(d_obs_is["se"]),
+      looic_diff_obs_vs_is          = -2 * unname(d_obs_is["diff"]),
+      elpd_diff_joint_vs_is         = unname(d_joint_is["diff"]),
+      se_diff_joint_vs_is           = unname(d_joint_is["se"]),
+      looic_diff_joint_vs_is        = -2 * unname(d_joint_is["diff"]),
+      elpd_diff_abs_vs_is           = unname(d_abs_is["diff"]),
+      se_diff_abs_vs_is             = unname(d_abs_is["se"]),
+      looic_rank_obs                = unname(rank_obs_vec[mn]),
+      looic_rank_joint              = unname(rank_joint_vec[mn]),
+      elpd_diff_corr_vs_indep_obs   = unname(d_corr_obs["diff"]),
+      se_diff_corr_vs_indep_obs     = unname(d_corr_obs["se"]),
+      elpd_diff_corr_vs_indep_joint = unname(d_corr_joint["diff"]),
+      se_diff_corr_vs_indep_joint   = unname(d_corr_joint["se"]),
+      elpd_diff_miss_vs_mar_obs     = unname(d_miss_obs["diff"]),
+      se_diff_miss_vs_mar_obs       = unname(d_miss_obs["se"])
+    )
+  }))
+
+  # ----------------------------------------------------------------------------
+  # E. Combine estimates, merge truth, and run downstream regression
   # ----------------------------------------------------------------------------
   combined_ideal_points <- bind_rows(model_results) %>%
+    left_join(paired_loo_tbl, by = "model") %>%
     left_join(true_ideal, by = c("person_id", "time_id")) %>%
     mutate(
       in_interval = as.numeric((true_ideal_point > ideal_point_low) &

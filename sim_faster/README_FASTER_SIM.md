@@ -77,6 +77,9 @@ sbatch --array=1 sim_faster/submit_sim_array.slurm
 # 2. Submit full 48-task array (up to 12 nodes):
 sbatch --array=1-48%48 sim_faster/submit_sim_array.slurm
 
+# 2b. Force-rerun all 48 tasks (overwriting existing data/sim_v2/sim_models_iter*.rds):
+sbatch --export=ALL,FORCE=1 --array=1-48%48 sim_faster/submit_sim_array.slurm
+
 # Monitor & inspect efficiency:
 squeue -u $USER
 seff <job_id>

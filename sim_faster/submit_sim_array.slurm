@@ -90,6 +90,7 @@ export MISSING DISCRIM_CORR INCLUDE_MISS_ITEMS FIT_DISCRIM_CORR SEED
 export CORES_PER_TASK=4
 export NWORKERS=4
 export RUN_MODELS="${RUN_MODELS:-all}"
+export COMPUTE_LOO="${COMPUTE_LOO:-1}"
 
 # Prevent OpenBLAS/OMP thread oversubscription inside Stan TBB reduce_sum / mclapply
 export OMP_NUM_THREADS=1
@@ -101,7 +102,7 @@ echo "TAMU FASTER Simulation Job ${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID} on
 echo "Started:  $(date)"
 echo "Grid:     ITER=${ITER} (batch=${BATCH}) NSIMS=${NSIMS} N=${NPERSON} J=${NITEM} T=${TIMEPOINTS}"
 echo "DGP:      TIMEPROC=${TIMEPROC} TIMESD=${TIMESD} MISSING=${MISSING} DISCRIM_CORR=${DISCRIM_CORR}"
-echo "Options:  INCLUDE_MISS_ITEMS=${INCLUDE_MISS_ITEMS} FIT_DISCRIM_CORR=${FIT_DISCRIM_CORR} RUN_MODELS=${RUN_MODELS}"
+echo "Options:  INCLUDE_MISS_ITEMS=${INCLUDE_MISS_ITEMS} FIT_DISCRIM_CORR=${FIT_DISCRIM_CORR} RUN_MODELS=${RUN_MODELS} COMPUTE_LOO=${COMPUTE_LOO}"
 echo "Compute:  CPUs=${SLURM_CPUS_PER_TASK} (NWORKERS=${NWORKERS} x CORES_PER_TASK=${CORES_PER_TASK})"
 echo "CmdStan:  ${CMDSTAN_PATH}"
 echo "=========================================================================="

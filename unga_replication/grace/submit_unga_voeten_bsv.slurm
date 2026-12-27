@@ -4,9 +4,10 @@
 ## Texas A&M HPRC Slurm job for Bailey, Strezhnev, & Voeten (2017) dynamic
 ## ordinal probit MCMC on the exact same 783,545 MAR UNGA votes as GP/RW MAR.
 ##
-## Runs 4 parallel Rcpp Gibbs/MH chains (4,000 burn-in + 20,000 sampling,
-## thin = 20 -> 1,000 draws/chain = 4,000 draws total) and saves full posterior
-## draws of (Theta, Beta, Gamma1, Gamma2) for exact Bayesian PSIS-LOO / WAIC.
+## Runs 4 parallel Rcpp Gibbs/MH chains (20,000 burn-in + 80,000 sampling,
+## thin = 80 -> 1,000 draws/chain = 4,000 draws total, tuned sigmaMH = 0.30
+## for ~43% MH acceptance) and saves full posterior draws of
+## (Theta, Beta, Gamma1, Gamma2) for exact Bayesian PSIS-LOO / WAIC.
 ##
 ## Uses the exact same modules and scratch paths as submit_unga_rw.slurm and
 ## submit_unga_gp.slurm (works on both Grace and FASTER).
@@ -50,14 +51,15 @@ export DATA_RDS="${PROJECT_DIR}/data/unga/unga_merged_1946_2023.rds"
 export CPP_FILE="${PROJECT_DIR}/unga_replication/bsv2017_mcmc.cpp"
 export ERA="full"
 export NCHAINS=4
-export BURN=4000
-export NSAMP=20000
-export THIN=20
+export BURN=20000
+export NSAMP=80000
+export THIN=80
 export SMOOTH=0.5
+export SIGMA_MH=0.30
 export NCORES="${SLURM_CPUS_PER_TASK}"
 export SEED=202617
 export RUN_TAG="unga_full_bsv2017_mar_mcmc"
-export PRINT_EVERY=2000
+export PRINT_EVERY=10000
 
 # Prevent OpenBLAS/OMP thread oversubscription across forked R chains
 export OMP_NUM_THREADS=1
@@ -68,7 +70,7 @@ echo "==========================================================================
 echo "TAMU HPRC BSV (2017) Probit MAR Job ${SLURM_JOB_ID} on $(hostname)"
 echo "Started:  $(date)"
 echo "Run tag:  ${RUN_TAG}"
-echo "MCMC:     chains=${NCHAINS} burn=${BURN} samp=${NSAMP} thin=${THIN} smooth=${SMOOTH} cores=${NCORES}"
+echo "MCMC:     chains=${NCHAINS} burn=${BURN} samp=${NSAMP} thin=${THIN} smooth=${SMOOTH} sigmaMH=${SIGMA_MH} cores=${NCORES}"
 echo "Outdir:   ${OUTDIR}"
 echo "=========================================================================="
 

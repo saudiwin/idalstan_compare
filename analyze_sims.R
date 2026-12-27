@@ -101,6 +101,25 @@ read_sim_file <- function(filename) {
     df$cor_abs_discrim <- NA_real_
     df$rmse_abs_discrim <- NA_real_
   }
+  loo_num_cols <- c(
+    "n_obs_loo", "elpd_loo_obs", "se_elpd_loo_obs", "looic_obs",
+    "p_loo_obs", "waic_obs", "pareto_k_bad_obs", "mean_elpd_obs",
+    "n_joint_loo", "elpd_loo_joint", "se_elpd_loo_joint", "looic_joint",
+    "p_loo_joint", "waic_joint", "pareto_k_bad_joint", "mean_elpd_joint",
+    "elpd_loo_abs", "looic_abs", "mean_elpd_abs",
+    "elpd_diff_obs_vs_is", "se_diff_obs_vs_is", "looic_diff_obs_vs_is",
+    "elpd_diff_joint_vs_is", "se_diff_joint_vs_is", "looic_diff_joint_vs_is",
+    "elpd_diff_abs_vs_is", "se_diff_abs_vs_is",
+    "looic_rank_obs", "looic_rank_joint",
+    "elpd_diff_corr_vs_indep_obs", "se_diff_corr_vs_indep_obs",
+    "elpd_diff_corr_vs_indep_joint", "se_diff_corr_vs_indep_joint",
+    "elpd_diff_miss_vs_mar_obs", "se_diff_miss_vs_mar_obs",
+    "oracle_elpd_obs", "kl_div_obs", "oracle_elpd_joint", "kl_div_joint",
+    "loo_bias_obs", "loo_bias_joint"
+  )
+  for (lc in loo_num_cols) {
+    if (!(lc %in% names(df))) df[[lc]] <- NA_real_
+  }
   if (!("missingness" %in% names(df)) && !is.null(sim_grid)) {
     df <- left_join(
       select(df, -any_of(c("true_coef"))),
@@ -240,6 +259,48 @@ rep_summary <- sim_draws %>%
     est_discrim_rho_high = first(est_discrim_rho_high),
     rho_in_interval  = first(rho_in_interval),
     time_elapsed_min = first(time_elapsed_min),
+    # Exact PSIS-LOO & WAIC metrics (observed votes, joint vote+missingness, absence stage)
+    n_obs_loo                     = first(n_obs_loo),
+    elpd_loo_obs                  = first(elpd_loo_obs),
+    se_elpd_loo_obs               = first(se_elpd_loo_obs),
+    looic_obs                     = first(looic_obs),
+    p_loo_obs                     = first(p_loo_obs),
+    waic_obs                      = first(waic_obs),
+    pareto_k_bad_obs              = first(pareto_k_bad_obs),
+    mean_elpd_obs                 = first(mean_elpd_obs),
+    n_joint_loo                   = first(n_joint_loo),
+    elpd_loo_joint                = first(elpd_loo_joint),
+    se_elpd_loo_joint             = first(se_elpd_loo_joint),
+    looic_joint                   = first(looic_joint),
+    p_loo_joint                   = first(p_loo_joint),
+    waic_joint                    = first(waic_joint),
+    pareto_k_bad_joint            = first(pareto_k_bad_joint),
+    mean_elpd_joint               = first(mean_elpd_joint),
+    elpd_loo_abs                  = first(elpd_loo_abs),
+    looic_abs                     = first(looic_abs),
+    mean_elpd_abs                 = first(mean_elpd_abs),
+    elpd_diff_obs_vs_is           = first(elpd_diff_obs_vs_is),
+    se_diff_obs_vs_is             = first(se_diff_obs_vs_is),
+    looic_diff_obs_vs_is          = first(looic_diff_obs_vs_is),
+    elpd_diff_joint_vs_is         = first(elpd_diff_joint_vs_is),
+    se_diff_joint_vs_is           = first(se_diff_joint_vs_is),
+    looic_diff_joint_vs_is        = first(looic_diff_joint_vs_is),
+    elpd_diff_abs_vs_is           = first(elpd_diff_abs_vs_is),
+    se_diff_abs_vs_is             = first(se_diff_abs_vs_is),
+    looic_rank_obs                = first(looic_rank_obs),
+    looic_rank_joint              = first(looic_rank_joint),
+    elpd_diff_corr_vs_indep_obs   = first(elpd_diff_corr_vs_indep_obs),
+    se_diff_corr_vs_indep_obs     = first(se_diff_corr_vs_indep_obs),
+    elpd_diff_corr_vs_indep_joint = first(elpd_diff_corr_vs_indep_joint),
+    se_diff_corr_vs_indep_joint   = first(se_diff_corr_vs_indep_joint),
+    elpd_diff_miss_vs_mar_obs     = first(elpd_diff_miss_vs_mar_obs),
+    se_diff_miss_vs_mar_obs       = first(se_diff_miss_vs_mar_obs),
+    oracle_elpd_obs               = first(oracle_elpd_obs),
+    kl_div_obs                    = first(kl_div_obs),
+    oracle_elpd_joint             = first(oracle_elpd_joint),
+    kl_div_joint                  = first(kl_div_joint),
+    loo_bias_obs                  = first(loo_bias_obs),
+    loo_bias_joint                = first(loo_bias_joint),
     .groups = "drop"
   ) %>%
   mutate(across(where(is.numeric), ~ ifelse(is.nan(.x), NA_real_, .x)))
@@ -282,14 +343,127 @@ cond_summary <- rep_summary %>%
     cor_abs_mean       = mean_ci_normal(cor_abs_discrim, -1, 1)["mean"],
     cor_abs_lo         = mean_ci_normal(cor_abs_discrim, -1, 1)["low"],
     cor_abs_hi         = mean_ci_normal(cor_abs_discrim, -1, 1)["high"],
+    mean_elpd_obs_mean = mean_ci_normal(mean_elpd_obs)["mean"],
+    mean_elpd_obs_lo   = mean_ci_normal(mean_elpd_obs)["low"],
+    mean_elpd_obs_hi   = mean_ci_normal(mean_elpd_obs)["high"],
+    elpd_diff_obs_mean = mean_ci_normal(elpd_diff_obs_vs_is)["mean"],
+    elpd_diff_obs_lo   = mean_ci_normal(elpd_diff_obs_vs_is)["low"],
+    elpd_diff_obs_hi   = mean_ci_normal(elpd_diff_obs_vs_is)["high"],
+    looic_obs_mean     = mean(looic_obs, na.rm = TRUE),
+    looic_rank_obs_mean = mean(looic_rank_obs, na.rm = TRUE),
+    pareto_k_obs_mean  = mean_ci_normal(pareto_k_bad_obs, 0, 1)["mean"],
+    mean_elpd_joint_mean = mean_ci_normal(mean_elpd_joint)["mean"],
+    elpd_diff_joint_mean = mean_ci_normal(elpd_diff_joint_vs_is)["mean"],
+    elpd_diff_joint_lo   = mean_ci_normal(elpd_diff_joint_vs_is)["low"],
+    elpd_diff_joint_hi   = mean_ci_normal(elpd_diff_joint_vs_is)["high"],
+    looic_joint_mean     = mean(looic_joint, na.rm = TRUE),
+    looic_rank_joint_mean = mean(looic_rank_joint, na.rm = TRUE),
+    pareto_k_joint_mean  = mean_ci_normal(pareto_k_bad_joint, 0, 1)["mean"],
+    kl_div_obs_mean      = mean_ci_normal(kl_div_obs, 0, Inf)["mean"],
+    kl_div_obs_lo        = mean_ci_normal(kl_div_obs, 0, Inf)["low"],
+    kl_div_obs_hi        = mean_ci_normal(kl_div_obs, 0, Inf)["high"],
+    kl_div_joint_mean    = mean_ci_normal(kl_div_joint, 0, Inf)["mean"],
+    kl_div_joint_lo      = mean_ci_normal(kl_div_joint, 0, Inf)["low"],
+    kl_div_joint_hi      = mean_ci_normal(kl_div_joint, 0, Inf)["high"],
+    loo_bias_obs_mean    = mean(loo_bias_obs, na.rm = TRUE),
+    loo_bias_joint_mean  = mean(loo_bias_joint, na.rm = TRUE),
     time_min_mean      = mean(time_elapsed_min, na.rm = TRUE),
     .groups = "drop"
   )
 
+# Dedicated PSIS-LOO & WAIC summary tables
+loo_cond_summary <- rep_summary %>%
+  group_by(model, model_label, model_group, miss_corr_label, missingness,
+           true_discrim_corr, time_process_label) %>%
+  summarise(
+    n_loo_obs            = sum(is.finite(elpd_loo_obs)),
+    mean_elpd_obs        = mean(mean_elpd_obs, na.rm = TRUE),
+    looic_obs_mean       = mean(looic_obs, na.rm = TRUE),
+    waic_obs_mean        = mean(waic_obs, na.rm = TRUE),
+    p_loo_obs_mean       = mean(p_loo_obs, na.rm = TRUE),
+    elpd_diff_obs_vs_is  = mean(elpd_diff_obs_vs_is, na.rm = TRUE),
+    looic_diff_obs_vs_is = mean(looic_diff_obs_vs_is, na.rm = TRUE),
+    pct_beat_is_obs      = mean(elpd_diff_obs_vs_is > 0, na.rm = TRUE),
+    looic_rank_obs_mean  = mean(looic_rank_obs, na.rm = TRUE),
+    pct_k_bad_obs        = 100 * mean(pareto_k_bad_obs, na.rm = TRUE),
+    n_loo_joint          = sum(is.finite(elpd_loo_joint)),
+    mean_elpd_joint      = mean(mean_elpd_joint, na.rm = TRUE),
+    looic_joint_mean     = mean(looic_joint, na.rm = TRUE),
+    waic_joint_mean      = mean(waic_joint, na.rm = TRUE),
+    p_loo_joint_mean     = mean(p_loo_joint, na.rm = TRUE),
+    elpd_diff_joint_vs_is  = mean(elpd_diff_joint_vs_is, na.rm = TRUE),
+    looic_diff_joint_vs_is = mean(looic_diff_joint_vs_is, na.rm = TRUE),
+    pct_beat_is_joint    = mean(elpd_diff_joint_vs_is > 0, na.rm = TRUE),
+    looic_rank_joint_mean = mean(looic_rank_joint, na.rm = TRUE),
+    pct_k_bad_joint      = 100 * mean(pareto_k_bad_joint, na.rm = TRUE),
+    mean_elpd_abs        = mean(mean_elpd_abs, na.rm = TRUE),
+    elpd_diff_abs_vs_is  = mean(elpd_diff_abs_vs_is, na.rm = TRUE),
+    oracle_elpd_obs_mean = mean(oracle_elpd_obs, na.rm = TRUE),
+    kl_div_obs_mean      = mean(kl_div_obs, na.rm = TRUE),
+    loo_bias_obs_mean    = mean(loo_bias_obs, na.rm = TRUE),
+    oracle_elpd_jnt_mean = mean(oracle_elpd_joint, na.rm = TRUE),
+    kl_div_joint_mean    = mean(kl_div_joint, na.rm = TRUE),
+    loo_bias_joint_mean  = mean(loo_bias_joint, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.nan(.x), NA_real_, .x)))
+
+loo_corr_selection <- rep_summary %>%
+  filter(fits_discrim_corr, is.finite(elpd_diff_corr_vs_indep_joint) | is.finite(elpd_diff_corr_vs_indep_obs)) %>%
+  mutate(
+    z_corr_obs   = ifelse(se_diff_corr_vs_indep_obs > 0, elpd_diff_corr_vs_indep_obs / se_diff_corr_vs_indep_obs, NA_real_),
+    z_corr_joint = ifelse(se_diff_corr_vs_indep_joint > 0, elpd_diff_corr_vs_indep_joint / se_diff_corr_vs_indep_joint, NA_real_)
+  ) %>%
+  group_by(model, model_label, true_discrim_corr, time_process_label) %>%
+  summarise(
+    n_pairs                   = n(),
+    elpd_diff_obs_mean        = mean_ci_normal(elpd_diff_corr_vs_indep_obs)["mean"],
+    elpd_diff_obs_lo          = mean_ci_normal(elpd_diff_corr_vs_indep_obs)["low"],
+    elpd_diff_obs_hi          = mean_ci_normal(elpd_diff_corr_vs_indep_obs)["high"],
+    pct_corr_wins_obs         = mean(elpd_diff_corr_vs_indep_obs > 0, na.rm = TRUE),
+    pct_corr_sig_obs          = mean(z_corr_obs > 1.96, na.rm = TRUE),
+    elpd_diff_joint_mean      = mean_ci_normal(elpd_diff_corr_vs_indep_joint)["mean"],
+    elpd_diff_joint_lo        = mean_ci_normal(elpd_diff_corr_vs_indep_joint)["low"],
+    elpd_diff_joint_hi        = mean_ci_normal(elpd_diff_corr_vs_indep_joint)["high"],
+    looic_diff_joint_mean     = -2 * mean(elpd_diff_corr_vs_indep_joint, na.rm = TRUE),
+    pct_corr_wins_joint       = mean(elpd_diff_corr_vs_indep_joint > 0, na.rm = TRUE),
+    pct_corr_sig_joint        = mean(z_corr_joint > 1.96, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.nan(.x), NA_real_, .x)))
+
+loo_miss_ind_summary <- rep_summary %>%
+  filter(uses_miss_items, is.finite(elpd_diff_miss_vs_mar_obs)) %>%
+  mutate(
+    z_miss_obs = ifelse(se_diff_miss_vs_mar_obs > 0, elpd_diff_miss_vs_mar_obs / se_diff_miss_vs_mar_obs, NA_real_)
+  ) %>%
+  group_by(model, model_label, true_discrim_corr, time_process_label) %>%
+  summarise(
+    n_pairs                 = n(),
+    elpd_diff_miss_vs_mar   = mean_ci_normal(elpd_diff_miss_vs_mar_obs)["mean"],
+    elpd_diff_miss_lo       = mean_ci_normal(elpd_diff_miss_vs_mar_obs)["low"],
+    elpd_diff_miss_hi       = mean_ci_normal(elpd_diff_miss_vs_mar_obs)["high"],
+    pct_miss_ind_improves   = mean(elpd_diff_miss_vs_mar_obs > 0, na.rm = TRUE),
+    pct_miss_ind_sig_better = mean(z_miss_obs > 1.96, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.nan(.x), NA_real_, .x)))
+
 write_csv(rep_summary, file.path(out_data_dir, "rep_summary.csv"))
 write_csv(cond_summary, file.path(out_data_dir, "summary_by_condition.csv"))
-saveRDS(list(rep_summary = rep_summary, cond_summary = cond_summary),
-        file.path(out_data_dir, "sim_summaries.rds"))
+write_csv(loo_cond_summary, file.path(out_data_dir, "summary_loo_by_condition.csv"))
+write_csv(loo_corr_selection, file.path(out_data_dir, "summary_loo_corr_selection.csv"))
+write_csv(loo_miss_ind_summary, file.path(out_data_dir, "summary_loo_miss_ind.csv"))
+saveRDS(
+  list(
+    rep_summary          = rep_summary,
+    cond_summary         = cond_summary,
+    loo_cond_summary     = loo_cond_summary,
+    loo_corr_selection   = loo_corr_selection,
+    loo_miss_ind_summary = loo_miss_ind_summary
+  ),
+  file.path(out_data_dir, "sim_summaries.rds")
+)
 
 # discrim_rho recovery table (for discrim_corr = TRUE models)
 rho_summary <- rep_summary %>%
@@ -625,6 +799,172 @@ p_fail <- cond_summary %>%
   base_theme()
 save_plot(p_fail, "fit_failure_rate")
 
+# ------------------------------------------------------------------------------
+# 5. PSIS-LOO & WAIC comparison plots (when LOO metrics are present)
+# ------------------------------------------------------------------------------
+has_loo_obs   <- any(is.finite(rep_summary$elpd_loo_obs))
+has_loo_joint <- any(is.finite(rep_summary$elpd_loo_joint))
+
+if (has_loo_obs) {
+  # Plot 14: Mean out-of-sample ELPD per observed vote by model & time process
+  p_loo_mean <- cond_summary %>%
+    filter(!is.na(mean_elpd_obs_mean)) %>%
+    ggplot(aes(y = mean_elpd_obs_mean, x = reorder(model_label, mean_elpd_obs_mean))) +
+    geom_pointrange(aes(ymin = mean_elpd_obs_lo, ymax = mean_elpd_obs_hi,
+                        colour = miss_corr_label, linetype = miss_corr_label),
+                    position = position_dodge(0.6)) +
+    facet_wrap(~time_process_label, scales = "free_y") +
+    scale_colour_viridis_d(name = "Missingness / True rho") +
+    scale_linetype_discrete(name = "Missingness / True rho") +
+    labs(
+      y = "Mean ELPD_LOO per Observed Vote (Higher is Better)",
+      x = NULL,
+      caption = str_wrap("Exact PSIS-LOO expected log predictive density per observed roll-call vote (with 95% CIs across replications), aligned 1-to-1 on identical observed votes across all estimators.", 90)
+    ) +
+    base_theme()
+  save_plot(p_loo_mean, "loo_mean_elpd_obs_by_corr")
+
+  # Plot 15: Paired Delta-ELPD_LOO (observed votes) relative to idealstan (HMC)
+  if (any(is.finite(cond_summary$elpd_diff_obs_mean))) {
+    p_loo_diff_obs <- cond_summary %>%
+      filter(!is.na(elpd_diff_obs_mean)) %>%
+      ggplot(aes(y = elpd_diff_obs_mean, x = reorder(model_label, elpd_diff_obs_mean))) +
+      geom_hline(yintercept = 0, linetype = "dashed", colour = "grey45") +
+      geom_pointrange(aes(ymin = elpd_diff_obs_lo, ymax = elpd_diff_obs_hi,
+                          colour = miss_corr_label, linetype = miss_corr_label),
+                      position = position_dodge(0.6)) +
+      facet_wrap(~time_process_label, scales = "free_y") +
+      scale_colour_viridis_d(name = "Missingness / True rho") +
+      scale_linetype_discrete(name = "Missingness / True rho") +
+      labs(
+        y = "Paired Delta ELPD_LOO vs. idealstan HMC (Observed Votes)",
+        x = NULL,
+        caption = str_wrap("Within-replication paired PSIS-LOO difference (Model - idealstan HMC) on identical observed votes. Negative values indicate worse out-of-sample predictive fit than idealstan (HMC).", 90)
+      ) +
+      base_theme()
+    save_plot(p_loo_diff_obs, "loo_elpd_diff_obs_by_corr")
+  }
+
+  # Plot 16: Pareto-k > 0.7 diagnostic share by estimator
+  p_pk <- rep_summary %>%
+    filter(is.finite(pareto_k_bad_obs)) %>%
+    group_by(model_label, model_group, time_process_label) %>%
+    summarise(
+      pk_mean = mean_ci_normal(pareto_k_bad_obs, 0, 1)["mean"],
+      pk_lo   = mean_ci_normal(pareto_k_bad_obs, 0, 1)["low"],
+      pk_hi   = mean_ci_normal(pareto_k_bad_obs, 0, 1)["high"],
+      .groups = "drop"
+    ) %>%
+    ggplot(aes(x = pk_mean, y = fct_rev(model_label), colour = model_group)) +
+    geom_pointrange(aes(xmin = pk_lo, xmax = pk_hi)) +
+    facet_wrap(~time_process_label) +
+    scale_x_continuous(labels = scales::percent) +
+    scale_colour_viridis_d(name = "Model Class", end = 0.85) +
+    labs(
+      x = "Share of Observed Votes with Pareto-k > 0.7 (Lower is Better)",
+      y = NULL,
+      caption = str_wrap("PSIS-LOO Pareto-k > 0.7 diagnostic share across estimators. High Pareto-k values flag influential observations or posterior approximation mismatch (Laplace / Pathfinder / variational EM).", 90)
+    ) +
+    ggthemes::theme_clean() +
+    theme(legend.position = "top", plot.caption = element_text(size = 8))
+  save_plot(p_pk, "loo_pareto_k_diagnostics", width = 10.5, height = 6)
+
+  # Plot 16b: Exact Oracle Out-of-Sample KL Divergence per Vote (free of VI PSIS-LOO bias)
+  if (any(is.finite(cond_summary$kl_div_obs_mean))) {
+    p_kl <- cond_summary %>%
+      filter(!is.na(kl_div_obs_mean)) %>%
+      ggplot(aes(y = kl_div_obs_mean, x = reorder(model_label, kl_div_obs_mean))) +
+      geom_pointrange(aes(ymin = kl_div_obs_lo, ymax = kl_div_obs_hi,
+                          colour = miss_corr_label, linetype = miss_corr_label),
+                      position = position_dodge(0.6)) +
+      facet_wrap(~time_process_label, scales = "free_y") +
+      scale_colour_viridis_d(name = "Missingness / True rho") +
+      scale_linetype_discrete(name = "Missingness / True rho") +
+      labs(
+        y = "Exact Out-of-Sample KL Divergence per Vote (Lower is Better)",
+        x = NULL,
+        caption = str_wrap("Exact ground-truth KL divergence between each model's posterior predictive vote probabilities and the true DGP (free of variational PSIS-LOO p_loo bias).", 90)
+      ) +
+      base_theme()
+    save_plot(p_kl, "loo_oracle_kl_obs_by_corr")
+  }
+}
+
+if (has_loo_joint) {
+  # Plot 17: Paired Delta-ELPD_LOO (joint vote + missingness) faceted by true rho
+  loo_joint_rho <- rep_summary %>%
+    filter(missingness, is.finite(elpd_diff_joint_vs_is)) %>%
+    group_by(model_label, model_group, true_discrim_corr) %>%
+    summarise(
+      d_mean = mean_ci_normal(elpd_diff_joint_vs_is)["mean"],
+      d_lo   = mean_ci_normal(elpd_diff_joint_vs_is)["low"],
+      d_hi   = mean_ci_normal(elpd_diff_joint_vs_is)["high"],
+      .groups = "drop"
+    ) %>%
+    mutate(rho_facet = factor(paste0("True rho = ", true_discrim_corr)))
+
+  if (nrow(loo_joint_rho) > 0) {
+    p_loo_joint <- loo_joint_rho %>%
+      ggplot(aes(x = d_mean, y = fct_rev(model_label), colour = model_group)) +
+      geom_vline(xintercept = 0, linetype = "dashed", colour = "grey45") +
+      geom_pointrange(aes(xmin = d_lo, xmax = d_hi)) +
+      facet_wrap(~rho_facet, nrow = 1, scales = "free_x") +
+      scale_colour_viridis_d(name = "Model Class", end = 0.85) +
+      labs(
+        x = "Paired Delta ELPD_LOO vs. idealstan HMC (Joint Vote + Missingness)",
+        y = NULL,
+        caption = str_wrap("Within-replication paired joint PSIS-LOO difference (Model - idealstan HMC) across all missingness-aware models evaluated on identical vote + absence cells.", 90)
+      ) +
+      ggthemes::theme_clean() +
+      theme(legend.position = "top", plot.caption = element_text(size = 8))
+    save_plot(p_loo_joint, "loo_elpd_diff_joint_by_rho", width = 11, height = 5.5)
+  }
+
+  # Plot 18: Paired corr vs indep LOO selection across true rho (obs & joint)
+  corr_sel_long <- rep_summary %>%
+    filter(fits_discrim_corr) %>%
+    select(model_label, true_discrim_corr,
+           elpd_diff_corr_vs_indep_obs, elpd_diff_corr_vs_indep_joint) %>%
+    pivot_longer(
+      c(elpd_diff_corr_vs_indep_obs, elpd_diff_corr_vs_indep_joint),
+      names_to = "stage", values_to = "elpd_diff"
+    ) %>%
+    filter(is.finite(elpd_diff)) %>%
+    mutate(
+      stage = recode(
+        stage,
+        elpd_diff_corr_vs_indep_obs   = "Observed Votes Only",
+        elpd_diff_corr_vs_indep_joint = "Joint (Observed + Missingness)"
+      )
+    ) %>%
+    group_by(model_label, true_discrim_corr, stage) %>%
+    summarise(
+      d_mean = mean_ci_normal(elpd_diff)["mean"],
+      d_lo   = mean_ci_normal(elpd_diff)["low"],
+      d_hi   = mean_ci_normal(elpd_diff)["high"],
+      .groups = "drop"
+    )
+
+  if (nrow(corr_sel_long) > 0) {
+    p_corr_sel <- corr_sel_long %>%
+      ggplot(aes(x = factor(true_discrim_corr), y = d_mean,
+                 colour = model_label, group = model_label)) +
+      geom_hline(yintercept = 0, linetype = "dashed", colour = "grey45") +
+      geom_pointrange(aes(ymin = d_lo, ymax = d_hi), position = position_dodge(0.4)) +
+      geom_line(position = position_dodge(0.4), alpha = 0.65) +
+      facet_wrap(~stage, scales = "free_y") +
+      scale_colour_viridis_d(name = "Model", end = 0.85) +
+      labs(
+        x = "True Discrimination Correlation (rho)",
+        y = "Paired Delta ELPD_LOO (discrim_corr = TRUE minus FALSE)",
+        caption = str_wrap("Out-of-sample predictive gain of Gaussian-copula correlated discriminations over independent discriminations by matched estimation method. Values > 0 favor discrim_corr = TRUE.", 90)
+      ) +
+      ggthemes::theme_clean() +
+      theme(legend.position = "top", plot.caption = element_text(size = 8))
+    save_plot(p_corr_sel, "loo_corr_vs_indep_selection", width = 10.5, height = 5.5)
+  }
+}
+
 cat("\n=== Summary of key metrics (pooled over time processes) ===\n")
 rep_summary %>%
   group_by(miss_corr_label, model_label) %>%
@@ -637,9 +977,31 @@ rep_summary %>%
     r_reg = round(mean(cor_reg_discrim, na.rm = TRUE), 3),
     r_abs = round(mean(cor_abs_discrim, na.rm = TRUE), 3),
     rho_hat = round(mean(est_discrim_rho, na.rm = TRUE), 3),
+    elpd_obs = round(mean(mean_elpd_obs, na.rm = TRUE), 4),
+    kl_obs   = round(mean(kl_div_obs, na.rm = TRUE), 4),
+    d_elpd_obs = round(mean(elpd_diff_obs_vs_is, na.rm = TRUE), 1),
+    d_elpd_jnt = round(mean(elpd_diff_joint_vs_is, na.rm = TRUE), 1),
+    loo_bias = round(mean(loo_bias_obs, na.rm = TRUE), 1),
     min_run = round(mean(time_elapsed_min, na.rm = TRUE), 2),
     .groups = "drop"
   ) %>%
   print(n = Inf, width = Inf)
+
+if (nrow(loo_corr_selection) > 0) {
+  cat("\n=== PSIS-LOO model selection: discrim_corr = TRUE vs FALSE (pooled over time processes) ===\n")
+  rep_summary %>%
+    filter(fits_discrim_corr, is.finite(elpd_diff_corr_vs_indep_joint)) %>%
+    group_by(model_label, true_discrim_corr) %>%
+    summarise(
+      n = n(),
+      d_elpd_obs   = round(mean(elpd_diff_corr_vs_indep_obs, na.rm = TRUE), 1),
+      d_elpd_joint = round(mean(elpd_diff_corr_vs_indep_joint, na.rm = TRUE), 1),
+      d_looic_jnt  = round(-2 * mean(elpd_diff_corr_vs_indep_joint, na.rm = TRUE), 1),
+      pct_win_jnt  = round(100 * mean(elpd_diff_corr_vs_indep_joint > 0, na.rm = TRUE), 1),
+      pct_sig_jnt  = round(100 * mean((elpd_diff_corr_vs_indep_joint / se_diff_corr_vs_indep_joint) > 1.96, na.rm = TRUE), 1),
+      .groups = "drop"
+    ) %>%
+    print(n = Inf, width = Inf)
+}
 
 cat(sprintf("\nSaved summaries to %s and plots to %s\n", out_data_dir, plots_dir))
