@@ -1070,7 +1070,7 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
             omega2     = omega2
           ),
           .control = list(
-            threads = cores_per_task,
+            threads = 1L,
             verbose = FALSE,
             thresh  = 1e-6,
             maxit   = 500
@@ -1153,7 +1153,7 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
               omega2     = omega2
             ),
             .control = list(
-              threads = cores_per_task,
+              threads = 1L,
               verbose = FALSE,
               thresh  = 1e-6,
               maxit   = 500
@@ -1831,23 +1831,50 @@ simulate_task <- function(task_id) {
 }
 
 # ------------------------------------------------------------------------------
-# 5. Execute replications and save
+# 5. Execute replications (with per-rep checkpointing) and save
 # ------------------------------------------------------------------------------
 dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+ckpt_dir <- file.path(outdir, "checkpoints", sprintf("iter%d", sim_iter))
+dir.create(ckpt_dir, recursive = TRUE, showWarnings = FALSE)
+force_rerun <- env_lgl("FORCE", FALSE)
+
+# Pre-check sim_gp binary ONCE before forking workers (matching id_sim_gen flags)
+if (has_idealstan && time_process == "GP") {
+  sf_gp <- system.file("stan_files", "sim_gp.stan", package = "idealstan")
+  if (nzchar(sf_gp) && file.exists(sf_gp)) {
+    invisible(cmdstanr::cmdstan_model(sf_gp, include_paths = dirname(sf_gp), cpp_options = list()))
+  }
+}
 
 run_task_logged <- function(task_id) {
-  tryCatch(
-    simulate_task(task_id),
-    error = function(e) {
-      call_txt <- paste(deparse(conditionCall(e)), collapse = " ")
-      message(sprintf("!!! TASK %d ERROR in %s: %s", task_id, call_txt, conditionMessage(e)))
-      stop(e)
+  ckpt_file <- file.path(ckpt_dir, sprintf("rep%03d.rds", task_id))
+  if (file.exists(ckpt_file) && !force_rerun) {
+    cached <- tryCatch(readRDS(ckpt_file), error = function(e) NULL)
+    if (is.data.frame(cached) && nrow(cached) > 0L) {
+      cat(sprintf("[%s] Resumed cached task %d / %d (iter=%d) from %s\n",
+                  format(Sys.time(), "%H:%M:%S"), task_id, n_sims, sim_iter, basename(ckpt_file)))
+      flush.console()
+      return(cached)
     }
-  )
+  }
+  tryCatch({
+    res <- simulate_task(task_id)
+    saveRDS(res, ckpt_file)
+    cat(sprintf("[%s] Checkpointed task %d / %d (iter=%d) in %.1f sec\n",
+                format(Sys.time(), "%H:%M:%S"), task_id, n_sims, sim_iter,
+                as.numeric(res$task_time[1])))
+    flush.console()
+    res
+  }, error = function(e) {
+    call_txt <- paste(deparse(conditionCall(e)), collapse = " ")
+    message(sprintf("!!! TASK %d ERROR in %s: %s", task_id, call_txt, conditionMessage(e)))
+    stop(e)
+  })
 }
 
 if (num_workers > 1L) {
-  results_list <- mclapply(seq_len(n_sims), run_task_logged, mc.cores = num_workers)
+  results_list <- mclapply(seq_len(n_sims), run_task_logged,
+                           mc.cores = num_workers, mc.preschedule = FALSE)
 } else {
   results_list <- lapply(seq_len(n_sims), run_task_logged)
 }
