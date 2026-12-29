@@ -220,8 +220,21 @@ cat("===========================================================================
 # .init_stan(), eliminating L-BFGS funnel crashes in Laplace/Pathfinder.
 if (has_idealstan && pkg_ver >= "1.1") {
   stan_map_file <- system.file("stan_files", "irt_standard_map.stan", package = "idealstan")
+  stan_spl_file <- system.file("stan_files", "chunks", "l_splines_map.stan", package = "idealstan")
   has_ncp_copula <- nzchar(stan_map_file) && file.exists(stan_map_file) &&
     any(grepl("z_abs_raw", readLines(stan_map_file, warn = FALSE), fixed = TRUE))
+  has_spline_lfull <- nzchar(stan_spl_file) && file.exists(stan_spl_file) &&
+    any(grepl("mean(sp)", readLines(stan_spl_file, warn = FALSE), fixed = TRUE))
+  if (has_spline_lfull) {
+    cat("  idealstan person pinning: splines L_full anchor & AR(1) prior detected (PR #52)\n")
+  } else if (time_process %in% c("splines", "AR")) {
+    stop(
+      "Installed idealstan does not include saudiwin/idealstan#52 (splines L_full person pinning ",
+      "and AR(1) initial-state prior). Merge PRs #49 and #52 into master and reinstall idealstan ",
+      "(e.g. REINSTALL_IDEALSTAN=1 IDEALSTAN_REF=master Rscript sim_faster/00_setup_faster_sim_env.R).",
+      call. = FALSE
+    )
+  }
   if (has_ncp_copula) {
     cat("  idealstan copula: non-centered (z_abs_raw detected)\n")
   } else if (fit_discrim_corr) {
@@ -763,47 +776,58 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
 # --- Estimator 2: idealstan (HMC / Pathfinder / Laplace; indep / corr) -------
 fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_flag,
                                 model_name, time_process_ideal, time_sd_eff,
-                                spline_degree, gp_alpha_use,
-                                high_ids, low_ids, task_seed,
+                                spline_degree, person_sd_use,
+                                gp_rho_use, gp_alpha_use,
+                                pin_spec, task_seed,
                                 true_ideal, true_reg, true_abs,
                                 person_time_grid,
                                 loo_obs_df = NULL, loo_joint_df = NULL) {
-  message(sprintf("  Running %s (method=%s, discrim_corr=%s)",
-                  model_name, use_method, discrim_corr_flag))
+  message(sprintf("  Running %s (method=%s, discrim_corr=%s, const_type=%s)",
+                  model_name, use_method, discrim_corr_flag, pin_spec$const_type))
   t0 <- Sys.time()
 
-  # Disable nested Pathfinder init so Pathfinder/Laplace do not run L-BFGS twice
-  # and HMC starts cleanly from idealstan's native .init_stan() values.
-  init_pf_flag <- FALSE
+  # Use idealstan's default Pathfinder initialization for HMC so splines and
+  # GP chains start near the global mode (preventing local split-polarity
+  # traps from zero-initialized spline weights), while keeping it FALSE for
+  # Pathfinder/Laplace themselves so L-BFGS is not run twice.
+  init_pf_flag <- identical(use_method, "mcmc")
+
+  est_args <- list(
+    idealdata         = sim_data,
+    model_type        = model_type,
+    time_var          = 1 / time_sd_eff,
+    vary_ideal_pts    = time_process_ideal,
+    use_method        = use_method,
+    discrim_corr      = discrim_corr_flag,
+    discrim_corr_eta  = discrim_corr_eta,
+    init_pathfinder   = init_pf_flag,
+    nchains           = n_chains,
+    niters            = n_iters,
+    warmup            = n_warmup,
+    ncores            = cores_per_task,
+    person_sd         = person_sd_use,
+    ar1_down          = -1,
+    spline_degree     = spline_degree,
+    gp_rho            = gp_rho_use,
+    gp_alpha          = gp_alpha_use,
+    restrict_ind_high = pin_spec$restrict_ind_high,
+    restrict_ind_low  = pin_spec$restrict_ind_low,
+    fixtype           = "prefix",
+    const_type        = pin_spec$const_type,
+    seed              = task_seed
+  )
+  if (identical(pin_spec$const_type, "items")) {
+    est_args$restrict_N_high  <- pin_spec$restrict_N_high
+    est_args$restrict_sd_high <- pin_spec$restrict_sd_high
+    est_args$restrict_sd_low  <- pin_spec$restrict_sd_low
+    est_args$restrict_N_low   <- pin_spec$restrict_N_low
+  } else {
+    est_args$fix_high <- pin_spec$fix_high
+    est_args$fix_low  <- pin_spec$fix_low
+  }
 
   fit <- tryCatch(
-    id_estimate(
-      idealdata         = sim_data,
-      model_type        = model_type,
-      time_var          = 1 / time_sd_eff,
-      vary_ideal_pts    = time_process_ideal,
-      use_method        = use_method,
-      discrim_corr      = discrim_corr_flag,
-      discrim_corr_eta  = discrim_corr_eta,
-      init_pathfinder   = init_pf_flag,
-      nchains           = n_chains,
-      niters            = n_iters,
-      warmup            = n_warmup,
-      ncores            = cores_per_task,
-      person_sd         = 1,
-      ar1_down          = -1,
-      spline_degree     = spline_degree,
-      gp_alpha          = gp_alpha_use,
-      restrict_ind_high = high_ids$item_id,
-      restrict_ind_low  = low_ids$item_id,
-      restrict_N_high   = high_ids$shape,
-      restrict_sd_high  = high_ids$scale,
-      restrict_sd_low   = low_ids$shape,
-      restrict_N_low    = low_ids$scale,
-      fixtype           = "prefix",
-      const_type        = "items",
-      seed              = task_seed
-    ),
+    do.call(id_estimate, est_args),
     error = function(e) {
       message(sprintf("  %s FAILED: %s", model_name, conditionMessage(e)))
       NULL
@@ -1144,7 +1168,11 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
               bill.session = bill_session,
               `T`          = Tpts
             ),
-            .starts = list(alpha = alpha_start, beta = beta_start, x = x_start),
+            .starts = list(
+              alpha = matrix(alpha_hat, ncol = 1),
+              beta  = matrix(beta_hat, ncol = 1),
+              x     = x_hat
+            ),
             .priors = list(
               x.mu0      = x_mu0,
               x.sigma0   = x_sigma0,
@@ -1165,16 +1193,24 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
     }, error = function(e) NULL)
 
     if (!is.null(fit_boot) && !is.null(fit_boot$means$x)) {
-      bootstrap_results[, , b] <- fit_boot$means$x
+      fb_x <- fit_boot$means$x
+      # Align each bootstrap draw's global polarity to the main EM fit x_hat
+      r_fb <- suppressWarnings(cor(as.numeric(fb_x), as.numeric(x_hat), use = "complete.obs"))
+      if (is.finite(r_fb) && r_fb < 0) fb_x <- -fb_x
+      bootstrap_results[, , b] <- fb_x
     }
   }
 
   elap <- elapsed_secs(t0)
 
-  # Summarize bootstrap draws (or fall back to standardized point estimates if < 20 valid)
+  # Standardized main EM point estimate + sign-aligned bootstrap 95% CIs
+  x_std <- matrix(as.numeric(scale(as.numeric(x_hat))), nrow = N, ncol = Tpts)
+  pt_df <- expand_grid(person_id = as.character(seq_len(N)), time_id = seq_len(Tpts)) %>%
+    mutate(ideal_point = x_std[cbind(as.integer(person_id), time_id)])
+
   valid_boots <- which(apply(bootstrap_results, 3, function(m) !all(is.na(m))))
   if (length(valid_boots) >= 20) {
-    bootstrap_long <- as.data.frame.table(
+    ci_df <- as.data.frame.table(
       bootstrap_results[, , valid_boots, drop = FALSE],
       responseName = "Ideal_Point"
     ) %>%
@@ -1188,20 +1224,18 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
       mutate(Ideal_Point = as.numeric(scale(Ideal_Point))) %>%
       group_by(person_id, time_id) %>%
       summarise(
-        ideal_point      = mean(Ideal_Point, na.rm = TRUE),
         ideal_point_low  = quantile(Ideal_Point, 0.025, na.rm = TRUE),
         ideal_point_high = quantile(Ideal_Point, 0.975, na.rm = TRUE),
         .groups = "drop"
-      ) %>%
+      )
+    bootstrap_long <- left_join(pt_df, ci_df, by = c("person_id", "time_id")) %>%
       mutate(
         model        = model_name,
         time_elapsed = as.difftime(elap, units = "secs")
       )
   } else {
-    x_std <- matrix(as.numeric(scale(as.numeric(x_hat))), nrow = N, ncol = Tpts)
-    bootstrap_long <- expand_grid(person_id = as.character(seq_len(N)), time_id = seq_len(Tpts)) %>%
+    bootstrap_long <- pt_df %>%
       mutate(
-        ideal_point      = x_std[cbind(as.integer(person_id), time_id)],
         ideal_point_low  = NA_real_,
         ideal_point_high = NA_real_,
         model            = model_name,
@@ -1335,22 +1369,31 @@ simulate_task <- function(task_id) {
                   task_id, n_sims, sim_iter, task_seed))
   task_t0 <- Sys.time()
 
-  spline_degree <- if (time_process == "splines" && time_sd_input >= 1) 3L else 2L
-  time_sd_eff   <- if (time_process == "splines") 0.4 else time_sd_input
-  gp_alpha_use  <- if (time_process == "GP" && time_sd_eff == 1) 0.2 else 0.5
-  num_ids       <- 1L
+  spline_degree       <- if (time_process == "splines" && time_sd_input >= 1) 3L else 2L
+  time_sd_eff         <- if (time_process == "splines") 0.4 else time_sd_input
+  # Matched DGP & estimation hyperparameters across time processes:
+  #   - GP: realistic length-scale (gp_rho=0.20 -> mean rho=5 periods) and
+  #     marginal SD (gp_alpha=0.75/1.50 -> mean SD=1.33/0.67, total_sd ~ 1.8-2.2)
+  #   - Splines: spline_basis_sd=2.5 offsets B-spline partition-of-unity variance
+  #     contraction so total_sd ~ 1.9 (matching AR(1) and Random Walk SNR)
+  gp_rho_use          <- 0.20
+  gp_alpha_use        <- if (time_process == "GP" && time_sd_eff >= 1) 0.75 else if (time_process == "GP") 1.50 else 0.50
+  ideal_pts_sd_use    <- if (time_process == "GP") 1.5 else 1.0
+  spline_basis_sd_use <- 2.5
+  person_sd_use       <- if (time_process == "splines") spline_basis_sd_use else ideal_pts_sd_use
+  num_ids             <- 1L
 
   # --- Simulate dataset with idealstan >= 1.1 ---
   sim_data <- id_sim_gen(
     num_person      = n_persons,
     num_items       = n_items,
     time_sd         = time_sd_eff,
-    ideal_pts_sd    = 1,
+    ideal_pts_sd    = ideal_pts_sd_use,
     inflate         = missingness,
     discrim_corr    = true_discrim_corr,
     time_process    = time_process,
-    spline_basis_sd = 1,
-    gp_rho          = 0.5,
+    spline_basis_sd = spline_basis_sd_use,
+    gp_rho          = gp_rho_use,
     gp_alpha        = gp_alpha_use,
     time_points     = time_points,
     spline_degree   = spline_degree
@@ -1544,26 +1587,75 @@ simulate_task <- function(task_id) {
   # B. idealstan (HMC, Pathfinder, Laplace; discrim_corr = FALSE AND TRUE)
   # ----------------------------------------------------------------------------
   if (has_idealstan) {
-    # Identify items to pin (highest and lowest true vote discrimination)
-    item_time_ids <- distinct(sim_data@score_matrix, item_id, time_id) %>%
-      left_join(
-        tibble(discrim = true_reg_discrim, item_id = factor(seq_len(J))),
-        by = "item_id"
-      ) %>%
-      mutate(
-        time_id     = as.numeric(time_id),
-        time_period = as.numeric(cut(time_id, 2, labels = c(1, 2)))
-      ) %>%
-      group_by(time_period) %>%
-      dplyr::filter(discrim %in% c(max(discrim), min(discrim))) %>%
-      ungroup() %>%
-      mutate(
-        shape = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "alpha"),
-        scale = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "beta")
-      )
+    # Identification strategy:
+    #   - AR(1), Random Walk, and Splines: person pinning (const_type = "persons",
+    #     1 high + 1 low person, matching MCMCpack/emIRT). AR(1) and RW pin
+    #     L_tp1_var[1, s] (period t=1 ideal points); Splines pins L_full[s]
+    #     (exact time-mean ideal point; requires saudiwin/idealstan#52).
+    #   - GP: Fisher-information-weighted item pinning (const_type = "items",
+    #     2 high + 2 low = 4 items across early/late halves), weighting
+    #     candidates by |discrim| * n_yes * n_no / (n_yes + n_no) so unanimous
+    #     or heavily missing items are never selected as polarity anchors.
+    if (time_process == "GP") {
+      n_pin_blocks <- 2L
+      item_time_ids <- score_df %>%
+        group_by(item_id, item_idx, time_id) %>%
+        summarise(
+          n_yes = sum(vote_01 == 1, na.rm = TRUE),
+          n_no  = sum(vote_01 == 0, na.rm = TRUE),
+          .groups = "drop"
+        ) %>%
+        mutate(
+          discrim     = true_reg_discrim[item_idx],
+          time_id     = as.numeric(time_id),
+          time_period = as.integer(cut(time_id, breaks = n_pin_blocks, labels = FALSE)),
+          vote_var    = (n_yes * n_no) / pmax(n_yes + n_no, 1),
+          pos_info    = pmax(discrim, 0) * vote_var,
+          neg_info    = pmax(-discrim, 0) * vote_var,
+          shape       = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "alpha"),
+          scale       = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "beta")
+        )
 
-    high_ids <- arrange(item_time_ids, desc(discrim)) %>% dplyr::slice(seq_len(num_ids))
-    low_ids  <- arrange(item_time_ids, discrim)       %>% dplyr::slice(seq_len(num_ids))
+      high_ids <- item_time_ids %>%
+        group_by(time_period) %>%
+        arrange(desc(pos_info), desc(discrim)) %>%
+        slice_head(n = 1L) %>%
+        ungroup() %>%
+        arrange(time_period)
+
+      low_ids <- item_time_ids %>%
+        dplyr::filter(!(item_id %in% high_ids$item_id)) %>%
+        group_by(time_period) %>%
+        arrange(desc(neg_info), discrim) %>%
+        slice_head(n = 1L) %>%
+        ungroup() %>%
+        arrange(time_period)
+
+      pin_spec <- list(
+        const_type        = "items",
+        restrict_ind_high = as.character(high_ids$item_id),
+        restrict_ind_low  = as.character(low_ids$item_id),
+        restrict_N_high   = high_ids$shape,
+        restrict_sd_high  = high_ids$scale,
+        restrict_sd_low   = low_ids$shape,
+        restrict_N_low    = low_ids$scale
+      )
+    } else {
+      anchor_vec <- if (time_process == "splines") {
+        person_means
+      } else {
+        sim_data@simul_data$true_person[, 1L]
+      }
+      p_hi <- order(anchor_vec, decreasing = TRUE)[seq_len(num_ids)]
+      p_lo <- order(anchor_vec, decreasing = FALSE)[seq_len(num_ids)]
+      pin_spec <- list(
+        const_type        = "persons",
+        restrict_ind_high = as.character(p_hi),
+        restrict_ind_low  = as.character(p_lo),
+        fix_high          = as.numeric(anchor_vec[p_hi]),
+        fix_low           = as.numeric(anchor_vec[p_lo])
+      )
+    }
 
     model_type_is <- if (missingness) 2L else 1L
     time_process_ideal <- switch(
@@ -1602,9 +1694,10 @@ simulate_task <- function(task_id) {
         time_process_ideal = time_process_ideal,
         time_sd_eff        = time_sd_eff,
         spline_degree      = spline_degree,
+        person_sd_use      = person_sd_use,
+        gp_rho_use         = gp_rho_use,
         gp_alpha_use       = gp_alpha_use,
-        high_ids           = high_ids,
-        low_ids            = low_ids,
+        pin_spec           = pin_spec,
         task_seed          = task_seed,
         true_ideal         = true_ideal,
         true_reg           = true_reg_discrim,
@@ -1799,7 +1892,8 @@ simulate_task <- function(task_id) {
       missing_rate      = miss_rate
     )
 
-  # Downstream latent regression per model
+  # Downstream latent regression per model (standardize predictor to SD = 1
+  # to match true_ideal_point and prevent shrinkage-driven slope inflation)
   over_regs <- split(combined_ideal_points, combined_ideal_points$model) %>%
     lapply(function(this_data) {
       m_name <- this_data$model[1]
@@ -1807,7 +1901,9 @@ simulate_task <- function(task_id) {
         is.finite(this_data$outcome) &
         is.finite(this_data$covar)
       if (sum(ok_rows) >= 10 && sd(this_data$ideal_point[ok_rows]) > 0) {
-        c2 <- lm(outcome ~ ideal_point * covar, data = this_data[ok_rows, , drop = FALSE])
+        reg_df <- this_data[ok_rows, , drop = FALSE]
+        reg_df$ip_std <- as.numeric(scale(reg_df$ideal_point))
+        c2 <- lm(outcome ~ ip_std * covar, data = reg_df)
         c3 <- summary(c2)$coefficients
         if (nrow(c3) >= 4) {
           return(tibble(

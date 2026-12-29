@@ -61,18 +61,24 @@ cs_path <- sort(existing_cs, decreasing = TRUE)[1]
 set_cmdstan_path(cs_path)
 cat("Active CmdStan path:", cmdstan_path(), "| version:", cmdstan_version(), "\n\n")
 
-# 4. Install idealstan >= 1.1 with non-centered Gaussian copula (saudiwin/idealstan#49)
-#    Set IDEALSTAN_REF="master" once PR #49 is merged, or REINSTALL_IDEALSTAN=1 to force update.
-idealstan_ref <- Sys.getenv("IDEALSTAN_REF", unset = "fix/non-centered-discrim-corr")
+# 4. Install idealstan >= 1.1 with BOTH PR #49 (non-centered Gaussian copula, z_abs_raw)
+#    AND PR #52 (splines L_full person pinning & AR(1) initial-state prior).
+#    Merge PR #49 and PR #52 into saudiwin/idealstan@master, then run with
+#    REINSTALL_IDEALSTAN=1 (defaults to IDEALSTAN_REF="master").
+idealstan_ref <- Sys.getenv("IDEALSTAN_REF", unset = "master")
 force_reinstall <- Sys.getenv("REINSTALL_IDEALSTAN", unset = "0") == "1"
 has_ncp <- FALSE
+has_spline_pp <- FALSE
 if (requireNamespace("idealstan", quietly = TRUE)) {
   sf_check <- system.file("stan_files", "irt_standard_map.stan", package = "idealstan")
+  sf_spl   <- system.file("stan_files", "chunks", "l_splines_map.stan", package = "idealstan")
   has_ncp <- nzchar(sf_check) && file.exists(sf_check) &&
     any(grepl("z_abs_raw", readLines(sf_check, warn = FALSE), fixed = TRUE))
+  has_spline_pp <- nzchar(sf_spl) && file.exists(sf_spl) &&
+    any(grepl("mean(sp)", readLines(sf_spl, warn = FALSE), fixed = TRUE))
 }
 need_idealstan <- force_reinstall || !requireNamespace("idealstan", quietly = TRUE) ||
-  packageVersion("idealstan") < "1.1" || !has_ncp
+  packageVersion("idealstan") < "1.1" || !has_ncp || !has_spline_pp
 if (need_idealstan) {
   cat(sprintf("Installing idealstan from GitHub (saudiwin/idealstan@%s)...\n", idealstan_ref))
   remotes::install_github("saudiwin/idealstan", ref = idealstan_ref, lib = r_lib_dir,
@@ -83,19 +89,26 @@ library(idealstan)
 cat("Installed idealstan version:", as.character(packageVersion("idealstan")), "\n")
 stopifnot(packageVersion("idealstan") >= "1.1")
 sf_verify <- system.file("stan_files", "irt_standard_map.stan", package = "idealstan")
+sf_spl_verify <- system.file("stan_files", "chunks", "l_splines_map.stan", package = "idealstan")
 stopifnot(any(grepl("z_abs_raw", readLines(sf_verify, warn = FALSE), fixed = TRUE)))
-cat("Verified non-centered Gaussian copula (z_abs_raw) in irt_standard_map.stan\n\n")
+stopifnot(any(grepl("mean(sp)", readLines(sf_spl_verify, warn = FALSE), fixed = TRUE)))
+cat("Verified PR #49 (z_abs_raw) and PR #52 (splines L_full anchor) in idealstan\n\n")
 
-# 5. Pre-compile BOTH irt_standard_map.stan (estimation) AND sim_gp.stan (GP DGP)
+# 5. Pre-compile BOTH irt_standard_map.stan (estimation, threaded) AND
+#    sim_gp.stan (GP DGP, non-threaded to match idealstan:::.compile_stan())
 #    so concurrent SLURM array tasks never race on C++ compilation.
-for (stan_name in c("irt_standard_map.stan", "sim_gp.stan")) {
-  sf <- system.file("stan_files", stan_name, package = "idealstan")
+stan_specs <- list(
+  list(name = "irt_standard_map.stan", cpp_options = list(stan_threads = TRUE)),
+  list(name = "sim_gp.stan",           cpp_options = list())
+)
+for (sp in stan_specs) {
+  sf <- system.file("stan_files", sp$name, package = "idealstan")
   if (nzchar(sf) && file.exists(sf)) {
     cat("Pre-compiling Stan model:", sf, "\n")
     mod <- cmdstan_model(
       sf,
-      cpp_options = list(stan_threads = TRUE),
-      stanc_options = list("O1"),
+      include_paths = dirname(sf),
+      cpp_options = sp$cpp_options,
       force_recompile = TRUE
     )
     cat("  Compiled executable:", mod$exe_file(), "\n")
