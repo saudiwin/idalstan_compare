@@ -115,7 +115,9 @@ read_sim_file <- function(filename) {
     "elpd_diff_corr_vs_indep_joint", "se_diff_corr_vs_indep_joint",
     "elpd_diff_miss_vs_mar_obs", "se_diff_miss_vs_mar_obs",
     "oracle_elpd_obs", "kl_div_obs", "oracle_elpd_joint", "kl_div_joint",
-    "loo_bias_obs", "loo_bias_joint"
+    "loo_bias_obs", "loo_bias_joint",
+    "ess_bulk_median", "ess_bulk_q10", "ess_bulk_min",
+    "ess_tail_median", "ess_per_sec", "ess_min_per_sec"
   )
   for (lc in loo_num_cols) {
     if (!(lc %in% names(df))) df[[lc]] <- NA_real_
@@ -259,6 +261,12 @@ rep_summary <- sim_draws %>%
     est_discrim_rho_high = first(est_discrim_rho_high),
     rho_in_interval  = first(rho_in_interval),
     time_elapsed_min = first(time_elapsed_min),
+    ess_bulk_median  = first(ess_bulk_median),
+    ess_bulk_q10     = first(ess_bulk_q10),
+    ess_bulk_min     = first(ess_bulk_min),
+    ess_tail_median  = first(ess_tail_median),
+    ess_per_sec      = first(ess_per_sec),
+    ess_min_per_sec  = first(ess_min_per_sec),
     # Exact PSIS-LOO & WAIC metrics (observed votes, joint vote+missingness, absence stage)
     n_obs_loo                     = first(n_obs_loo),
     elpd_loo_obs                  = first(elpd_loo_obs),
@@ -367,7 +375,16 @@ cond_summary <- rep_summary %>%
     kl_div_joint_hi      = mean_ci_normal(kl_div_joint, 0, Inf)["high"],
     loo_bias_obs_mean    = mean(loo_bias_obs, na.rm = TRUE),
     loo_bias_joint_mean  = mean(loo_bias_joint, na.rm = TRUE),
-    time_min_mean      = mean(time_elapsed_min, na.rm = TRUE),
+    time_min_mean        = mean(time_elapsed_min, na.rm = TRUE),
+    ess_bulk_mean        = mean_ci_normal(ess_bulk_median, 0, Inf)["mean"],
+    ess_bulk_lo          = mean_ci_normal(ess_bulk_median, 0, Inf)["low"],
+    ess_bulk_hi          = mean_ci_normal(ess_bulk_median, 0, Inf)["high"],
+    ess_bulk_min_mean    = mean_ci_normal(ess_bulk_min, 0, Inf)["mean"],
+    ess_tail_mean        = mean_ci_normal(ess_tail_median, 0, Inf)["mean"],
+    ess_per_sec_mean     = mean_ci_normal(ess_per_sec, 0, Inf)["mean"],
+    ess_per_sec_lo       = mean_ci_normal(ess_per_sec, 0, Inf)["low"],
+    ess_per_sec_hi       = mean_ci_normal(ess_per_sec, 0, Inf)["high"],
+    ess_min_per_sec_mean = mean_ci_normal(ess_min_per_sec, 0, Inf)["mean"],
     .groups = "drop"
   )
 
@@ -783,6 +800,56 @@ p_time <- rep_summary %>%
   base_theme()
 save_plot(p_time, "time_elapsed")
 
+# Plot 12b & 12c: MCMC Effective Sample Size (Bulk ESS and Bulk ESS / second)
+if (any(is.finite(rep_summary$ess_bulk_median))) {
+  ess_plot_df <- rep_summary %>%
+    filter(is.finite(ess_bulk_median)) %>%
+    group_by(time_process_label, model_label) %>%
+    summarise(
+      ess_mean     = mean_ci_normal(ess_bulk_median, 0, Inf)["mean"],
+      ess_lo       = mean_ci_normal(ess_bulk_median, 0, Inf)["low"],
+      ess_hi       = mean_ci_normal(ess_bulk_median, 0, Inf)["high"],
+      ess_min_mean = mean(ess_bulk_min, na.rm = TRUE),
+      eps_mean     = mean_ci_normal(ess_per_sec, 0, Inf)["mean"],
+      eps_lo       = mean_ci_normal(ess_per_sec, 0, Inf)["low"],
+      eps_hi       = mean_ci_normal(ess_per_sec, 0, Inf)["high"],
+      .groups = "drop"
+    )
+
+  p_ess <- ess_plot_df %>%
+    mutate(ess_label = round(ess_mean, 0)) %>%
+    ggplot(aes(y = ess_mean, x = reorder(model_label, ess_mean))) +
+    geom_col(fill = "grey65") +
+    geom_errorbar(aes(ymin = ess_lo, ymax = ess_hi), width = 0.2, linewidth = 0.5, colour = "grey15") +
+    geom_text(aes(y = ess_hi, label = ess_label), vjust = -0.4, size = 2.8) +
+    facet_wrap(~time_process_label, scales = "free_y") +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.14))) +
+    labs(
+      y = "Median Bulk ESS (Standardized Ideal Points)",
+      x = NULL,
+      caption = str_wrap("Mean across replications of the median rank-normalized split bulk ESS (posterior::ess_bulk) across all standardized person-time ideal points (95% CIs). Shown for MCMC samplers only (idealstan HMC vs. MCMCpack Gibbs).", 88)
+    ) +
+    base_theme()
+  save_plot(p_ess, "ess_bulk")
+
+  p_ess_sec <- ess_plot_df %>%
+    filter(is.finite(eps_mean)) %>%
+    mutate(eps_label = round(eps_mean, 2)) %>%
+    ggplot(aes(y = eps_mean, x = reorder(model_label, eps_mean))) +
+    geom_col(fill = "grey65") +
+    geom_errorbar(aes(ymin = eps_lo, ymax = eps_hi), width = 0.2, linewidth = 0.5, colour = "grey15") +
+    geom_text(aes(y = eps_hi, label = eps_label), vjust = -0.4, size = 2.8) +
+    facet_wrap(~time_process_label, scales = "free_y") +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.14))) +
+    labs(
+      y = "Bulk ESS per Wall-Clock Second",
+      x = NULL,
+      caption = str_wrap("Sampling efficiency: median bulk ESS across standardized person-time ideal points divided by wall-clock runtime in seconds (mean with 95% CIs across replications, MCMC samplers only).", 88)
+    ) +
+    base_theme()
+  save_plot(p_ess_sec, "ess_per_sec")
+}
+
 # Plot 13: Fit failure rate (informative for Laplace/Pathfinder with discrim_corr=TRUE)
 p_fail <- cond_summary %>%
   ggplot(aes(y = failure_rate, x = reorder(model_label, failure_rate),
@@ -983,6 +1050,8 @@ rep_summary %>%
     d_elpd_jnt = round(mean(elpd_diff_joint_vs_is, na.rm = TRUE), 1),
     loo_bias = round(mean(loo_bias_obs, na.rm = TRUE), 1),
     min_run = round(mean(time_elapsed_min, na.rm = TRUE), 2),
+    ess_med = round(mean(ess_bulk_median, na.rm = TRUE), 0),
+    ess_sec = round(mean(ess_per_sec, na.rm = TRUE), 2),
     .groups = "drop"
   ) %>%
   print(n = Inf, width = Inf)

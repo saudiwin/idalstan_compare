@@ -424,6 +424,69 @@ compute_oracle_joint <- function(q_true, p_true, prob_q_fn, prob_p_fn, chunk_siz
   }, error = function(e) c(elpd = NA_real_, kl = NA_real_))
 }
 
+empty_ess_summary <- function() {
+  list(
+    ess_bulk_median = NA_real_,
+    ess_bulk_q10    = NA_real_,
+    ess_bulk_min    = NA_real_,
+    ess_tail_median = NA_real_,
+    ess_per_sec     = NA_real_,
+    ess_min_per_sec = NA_real_
+  )
+}
+
+# Compute rank-normalized split bulk/tail ESS across all standardized
+# person-time ideal points (for MCMC samplers: idealstan HMC and MCMCpack).
+compute_ess_summary <- function(draws_mat, n_chains = 1L, elap_sec = NA_real_) {
+  if (!requireNamespace("posterior", quietly = TRUE) ||
+      is.null(draws_mat) || !is.matrix(draws_mat) ||
+      nrow(draws_mat) < 8L || ncol(draws_mat) < 1L) {
+    return(empty_ess_summary())
+  }
+  # Standardize each draw (row) to mean 0, SD 1 to match standardized ideal points
+  rm <- rowMeans(draws_mat, na.rm = TRUE)
+  rs <- apply(draws_mat, 1L, sd, na.rm = TRUE)
+  rs[!is.finite(rs) | rs == 0] <- 1
+  z_mat <- (draws_mat - rm) / rs
+
+  S <- nrow(z_mat)
+  P <- ncol(z_mat)
+  nc <- max(1L, as.integer(n_chains))
+  if (nc > 1L && (S %% nc == 0L)) {
+    it_per_ch <- as.integer(S / nc)
+    arr <- array(NA_real_, dim = c(it_per_ch, nc, P))
+    for (ch in seq_len(nc)) {
+      idx <- ((ch - 1L) * it_per_ch + 1L):(ch * it_per_ch)
+      arr[, ch, ] <- z_mat[idx, , drop = FALSE]
+    }
+  } else {
+    arr <- array(z_mat, dim = c(S, 1L, P))
+  }
+
+  eb <- apply(arr, 3L, function(x) {
+    tryCatch(suppressWarnings(posterior::ess_bulk(x)), error = function(e) NA_real_)
+  })
+  et <- apply(arr, 3L, function(x) {
+    tryCatch(suppressWarnings(posterior::ess_tail(x)), error = function(e) NA_real_)
+  })
+  eb_ok <- eb[is.finite(eb)]
+  et_ok <- et[is.finite(et)]
+  med_b <- if (length(eb_ok) > 0L) median(eb_ok) else NA_real_
+  q10_b <- if (length(eb_ok) > 0L) unname(quantile(eb_ok, 0.10)) else NA_real_
+  min_b <- if (length(eb_ok) > 0L) min(eb_ok) else NA_real_
+  med_t <- if (length(et_ok) > 0L) median(et_ok) else NA_real_
+  eps   <- if (is.finite(med_b) && is.finite(elap_sec) && elap_sec > 0) med_b / elap_sec else NA_real_
+  meps  <- if (is.finite(min_b) && is.finite(elap_sec) && elap_sec > 0) min_b / elap_sec else NA_real_
+  list(
+    ess_bulk_median = med_b,
+    ess_bulk_q10    = q10_b,
+    ess_bulk_min    = min_b,
+    ess_tail_median = med_t,
+    ess_per_sec     = eps,
+    ess_min_per_sec = meps
+  )
+}
+
 make_placeholder_df <- function(person_time_grid, model_name, time_elapsed_sec,
                                 uses_miss_items = FALSE, fits_discrim_corr = FALSE,
                                 n_miss_items_added = NA_integer_) {
@@ -434,6 +497,12 @@ make_placeholder_df <- function(person_time_grid, model_name, time_elapsed_sec,
       ideal_point_high    = NA_real_,
       ideal_point_low     = NA_real_,
       time_elapsed        = as.difftime(time_elapsed_sec, units = "secs"),
+      ess_bulk_median     = NA_real_,
+      ess_bulk_q10        = NA_real_,
+      ess_bulk_min        = NA_real_,
+      ess_tail_median     = NA_real_,
+      ess_per_sec         = NA_real_,
+      ess_min_per_sec     = NA_real_,
       uses_miss_items     = uses_miss_items,
       fits_discrim_corr   = fits_discrim_corr,
       n_miss_items_added  = as.integer(n_miss_items_added),
@@ -502,7 +571,7 @@ compute_discrim_metrics <- function(est_reg = NULL, true_reg = NULL,
   )
 }
 
-# Attach per-model scalar metadata (discrim recovery, discrim_rho, LOO, flags)
+# Attach per-model scalar metadata (discrim recovery, discrim_rho, ESS, LOO, flags)
 attach_model_meta <- function(df, true_ideal, uses_miss_items, fits_discrim_corr,
                               n_miss_items_added = NA_integer_,
                               est_reg = NULL, true_reg = NULL,
@@ -510,11 +579,12 @@ attach_model_meta <- function(df, true_ideal, uses_miss_items, fits_discrim_corr
                               rho_est = NA_real_, rho_lo = NA_real_, rho_hi = NA_real_,
                               true_rho = NA_real_,
                               loo_obs = NULL, loo_joint = NULL, loo_abs = NULL,
-                              oracle_res = NULL) {
+                              oracle_res = NULL, ess_res = NULL) {
   if (is.null(loo_obs))    loo_obs    <- empty_loo_summary()
   if (is.null(loo_joint))  loo_joint  <- empty_loo_summary()
   if (is.null(loo_abs))    loo_abs    <- empty_loo_summary()
   if (is.null(oracle_res)) oracle_res <- empty_oracle_summary()
+  if (is.null(ess_res))    ess_res    <- empty_ess_summary()
   merged <- left_join(df, true_ideal %>% dplyr::select(person_id, time_id, true_ideal_point),
                       by = c("person_id", "time_id"))
   ideal_sign <- 1
@@ -534,6 +604,12 @@ attach_model_meta <- function(df, true_ideal, uses_miss_items, fits_discrim_corr
       fits_discrim_corr    = fits_discrim_corr,
       n_miss_items_added   = as.integer(n_miss_items_added),
       fit_failed           = FALSE,
+      ess_bulk_median      = ess_res$ess_bulk_median,
+      ess_bulk_q10         = ess_res$ess_bulk_q10,
+      ess_bulk_min         = ess_res$ess_bulk_min,
+      ess_tail_median      = ess_res$ess_tail_median,
+      ess_per_sec          = ess_res$ess_per_sec,
+      ess_min_per_sec      = ess_res$ess_min_per_sec,
       est_discrim_rho      = rho_est,
       est_discrim_rho_low  = rho_lo,
       est_discrim_rho_high = rho_hi,
@@ -762,6 +838,12 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
     }
   }
 
+  ess_res <- compute_ess_summary(
+    draws_mat = fit_mat[, theta_cols, drop = FALSE],
+    n_chains  = 1L,
+    elap_sec  = elap
+  )
+
   attach_model_meta(
     ip_df, true_ideal = true_ideal,
     uses_miss_items = uses_miss_items, fits_discrim_corr = FALSE,
@@ -769,7 +851,7 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
     est_reg = est_reg, true_reg = true_reg_use,
     est_abs = est_abs, true_abs = true_abs_use,
     loo_obs = loo_obs, loo_joint = loo_joint, loo_abs = loo_abs,
-    oracle_res = oracle_res
+    oracle_res = oracle_res, ess_res = ess_res
   )
 }
 
@@ -1032,6 +1114,19 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
     }
   }
 
+  # MCMC Effective Sample Size (rank-normalized split bulk/tail ESS) for HMC fits
+  ess_res <- empty_ess_summary()
+  if (identical(use_method, "mcmc")) {
+    tv_ess <- tryCatch(as.matrix(fit@time_varying), error = function(e) NULL)
+    if (is.null(tv_ess) || ncol(tv_ess) == 0L) {
+      tv_ess <- tryCatch(
+        as.matrix(posterior::as_draws_matrix(fit@stan_samples$draws("L_full"))),
+        error = function(e) NULL
+      )
+    }
+    ess_res <- compute_ess_summary(draws_mat = tv_ess, n_chains = n_chains, elap_sec = elap)
+  }
+
   attach_model_meta(
     ip_df, true_ideal = true_ideal,
     uses_miss_items = FALSE, fits_discrim_corr = discrim_corr_flag,
@@ -1041,7 +1136,7 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
     rho_est = rho_est, rho_lo = rho_lo, rho_hi = rho_hi,
     true_rho = if (discrim_corr_flag) true_discrim_corr else NA_real_,
     loo_obs = loo_obs, loo_joint = loo_joint, loo_abs = loo_abs,
-    oracle_res = oracle_res
+    oracle_res = oracle_res, ess_res = ess_res
   )
 }
 
