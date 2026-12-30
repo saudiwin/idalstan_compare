@@ -64,10 +64,10 @@ env_str <- function(name, default) {
 env_int <- function(name, default) as.integer(env_str(name, as.character(default)))
 
 data_rds     <- env_str("DATA_RDS", "data/unga/unga_merged_1946_2023.rds")
-gp_fit_path  <- env_str("GP_FIT",  "results/gp/unga_full_grmmix_mar_indep_gp_mcmc_fit.rds")
-rw_fit_path  <- env_str("RW_FIT",  "results/rw/unga_full_grmmix_mar_indep_rw_mcmc_fit.rds")
-bsv_fit_path <- env_str("BSV_FIT", "results/voeten_bsv/unga_full_bsv2017_mar_mcmc_fit.rds")
-cache_dir    <- env_str("CACHE_DIR", "results/loo_cache")
+gp_fit_path  <- env_str("GP_FIT",  "unga_replication/results/grace/gp/unga_full_grmmix_mar_indep_gp_mcmc_fit.rds")
+rw_fit_path  <- env_str("RW_FIT",  "unga_replication/results/grace/rw/unga_full_grmmix_mar_indep_rw_mcmc_fit.rds")
+bsv_fit_path <- env_str("BSV_FIT", "unga_replication/results/grace/voeten_bsv/unga_full_bsv2017_mar_mcmc_fit.rds")
+cache_dir    <- env_str("CACHE_DIR", "unga_replication/results/grace/loo_cache")
 outdir       <- env_str("OUTDIR", "unga_replication/plots/grace")
 cpp_file     <- env_str("CPP_FILE", "unga_replication/loo_ll_chunk.cpp")
 chunk_size   <- env_int("CHUNK_SIZE", 2000L)
@@ -77,8 +77,18 @@ force_recalc <- env_int("FORCE_RECALC", 0L) == 1L
 dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(outdir,    recursive = TRUE, showWarnings = FALSE)
 
-cat("Compiling C++ streaming log-likelihood kernels:", cpp_file, "\n")
-Rcpp::sourceCpp(cpp_file)
+# Only compile C++ streaming kernels if a requested model needs fresh LOO calculation
+need_cpp <- force_recalc || any(c(
+  file.exists(gp_fit_path)  && !file.exists(file.path(cache_dir, "gp_mar_loo_obs.rds")),
+  file.exists(rw_fit_path)  && !file.exists(file.path(cache_dir, "rw_mar_loo_obs.rds")),
+  file.exists(bsv_fit_path) && !file.exists(file.path(cache_dir, "bsv2017_mar_loo_obs.rds"))
+))
+if (need_cpp) {
+  cat("Compiling C++ streaming log-likelihood kernels:", cpp_file, "\n")
+  Rcpp::sourceCpp(cpp_file)
+} else {
+  cat("All PSIS-LOO caches present; skipping C++ compilation.\n")
+}
 
 # ------------------------------------------------------------------------------
 # 1. Canonical MAR observation table (exact 783,545 MAR votes, canonical order)
@@ -349,27 +359,31 @@ compute_bsv_loo <- function(fit_path, model_key = "bsv2017_mar",
 }
 
 # ------------------------------------------------------------------------------
-# 4. Run available models and build exact LOO-IC / WAIC comparison tables
+# 4. Run available models (from cache if present) and build exact LOO-IC / WAIC tables
 # ------------------------------------------------------------------------------
 loo_list <- list()
-if (file.exists(gp_fit_path)) {
+if (file.exists(gp_fit_path) || file.exists(file.path(cache_dir, "gp_mar_loo_obs.rds"))) {
   loo_list[["gp_mar"]]  <- compute_idealstan_loo(gp_fit_path, "gp_mar",  "idealstan GP (MAR)")
 }
-if (file.exists(rw_fit_path)) {
+if (file.exists(rw_fit_path) || file.exists(file.path(cache_dir, "rw_mar_loo_obs.rds"))) {
   loo_list[["rw_mar"]]  <- compute_idealstan_loo(rw_fit_path, "rw_mar",  "idealstan RW (MAR)")
 }
-if (file.exists(bsv_fit_path)) {
-  loo_list[["bsv_mar"]] <- compute_bsv_loo(bsv_fit_path, "bsv2017_mar", "Voeten BSV (2017) Probit RW (MAR)")
+if (file.exists(bsv_fit_path) || file.exists(file.path(cache_dir, "bsv2017_mar_loo_obs.rds"))) {
+  loo_list[["bsv_mar"]] <- compute_bsv_loo(bsv_fit_path, "bsv2017_mar", "Re-estimated Voeten BSV (2017) (MAR)")
 }
 
 stopifnot(length(loo_list) >= 1L)
+if ("bsv_mar" %in% names(loo_list)) {
+  loo_list[["bsv_mar"]]$model <- "Re-estimated Voeten BSV (2017) (MAR)"
+}
 
 subsets <- list(
-  all_1946_2023   = rep(TRUE, N_obs),
-  cat3_only       = votes$n_cats == 3L,
+  all_1946_2023    = rep(TRUE, N_obs),
+  cat3_only        = votes$n_cats == 3L,
+  cat2_only        = votes$n_cats == 2L,
   voeten_1946_2019 = votes$vote_year <= 2019L,
-  cold_war_pre90  = votes$vote_year < 1990L,
-  modern_1990_23  = votes$vote_year >= 1990L
+  cold_war_pre90   = votes$vote_year < 1990L,
+  modern_1990_23   = votes$vote_year >= 1990L
 )
 
 summarize_subset <- function(sub_name, mask) {
@@ -439,7 +453,160 @@ print(
   n = 50, width = 160
 )
 
-# Plot: per-session mean ELPD_LOO per vote across 1946-2023
+# ------------------------------------------------------------------------------
+# 5. Publication-ready LOO comparison plots
+# ------------------------------------------------------------------------------
+model_pal <- c(
+  "idealstan RW (MAR)"                   = "#1f7a5c",
+  "idealstan GP (MAR)"                   = "#2b6cb0",
+  "Re-estimated Voeten BSV (2017) (MAR)" = "#6b46c1",
+  "Voeten BSV (2017) Probit RW (MAR)"    = "#6b46c1"
+)
+
+# Normalize cached model label for BSV so legends stay consistent
+for (k in names(loo_list)) {
+  if (k == "bsv_mar") loo_list[[k]]$model <- "Re-estimated Voeten BSV (2017) (MAR)"
+}
+
+# Plot A (fig9_mar_loo_comparison.png): Paired ELPD_LOO gain over Re-estimated Voeten BSV (2017)
+# Top panel: Subset paired delta ELPD (+/- 95% CI) across all 6 vote subsets
+# Bottom panel: Session-by-session delta ELPD per vote (1946-2023) with +/- 95% CI ribbon
+if ("bsv_mar" %in% names(loo_list) && any(c("gp_mar", "rw_mar") %in% names(loo_list))) {
+  bsv_elpd <- loo_list[["bsv_mar"]]$elpd_loo_i
+  cand_keys <- intersect(c("rw_mar", "gp_mar"), names(loo_list))
+
+  subset_labels <- c(
+    all_1946_2023    = "All MAR Votes\n(1946-2023, N=783.5k)",
+    cat3_only        = "3-Category Votes\n(Yes/Abst/No, N=588.7k)",
+    cat2_only        = "2-Category Votes\n(Binary, N=194.8k)",
+    voeten_1946_2019 = "Voeten Era\n(1946-2019, N=734.6k)",
+    cold_war_pre90   = "Cold War Era\n(1946-1989, N=350.7k)",
+    modern_1990_23   = "Modern Era\n(1990-2023, N=432.9k)"
+  )
+
+  sub_diff_df <- bind_rows(lapply(names(subsets), function(sn) {
+    mk <- subsets[[sn]]
+    n_s <- sum(mk)
+    bind_rows(lapply(cand_keys, function(ck) {
+      d <- loo_list[[ck]]$elpd_loo_i[mk] - bsv_elpd[mk]
+      elpd_d <- sum(d)
+      se_d   <- sqrt(n_s * var(d))
+      tibble(
+        subset_key = sn,
+        subset_lbl = subset_labels[[sn]],
+        model      = loo_list[[ck]]$model,
+        elpd_diff  = elpd_d,
+        se_diff    = se_d,
+        z_stat     = elpd_d / se_d,
+        lbl_txt    = sprintf("+%s (z = %.1f)", format(round(elpd_d), big.mark = ","), elpd_d / se_d)
+      )
+    }))
+  })) %>%
+    mutate(
+      subset_lbl = factor(subset_lbl, levels = rev(unname(subset_labels))),
+      model      = factor(model, levels = c("idealstan RW (MAR)", "idealstan GP (MAR)"))
+    )
+
+  # Full-sample LOO-IC & p_loo headline subtitle
+  full_rows <- loo_summary %>% filter(subset == "all_1946_2023")
+  fmt_num <- function(x) format(round(x), big.mark = ",", trim = TRUE)
+  rw_r  <- full_rows %>% filter(model_key == "rw_mar")
+  gp_r  <- full_rows %>% filter(model_key == "gp_mar")
+  bsv_r <- full_rows %>% filter(model_key == "bsv_mar")
+  sub_head <- sprintf(
+    "Full-sample LOO-IC (p_loo): idealstan RW = %s (%s) | idealstan GP = %s (%s) | Voeten BSV = %s (%s)",
+    fmt_num(rw_r$looic),  fmt_num(rw_r$p_loo),
+    fmt_num(gp_r$looic),  fmt_num(gp_r$p_loo),
+    fmt_num(bsv_r$looic), fmt_num(bsv_r$p_loo)
+  )
+
+  max_x <- max(sub_diff_df$elpd_diff + 1.96 * sub_diff_df$se_diff)
+  p_top <- ggplot(sub_diff_df, aes(x = elpd_diff, y = subset_lbl, colour = model)) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey45", linewidth = 0.5) +
+    geom_errorbar(
+      aes(xmin = elpd_diff - 1.96 * se_diff, xmax = elpd_diff + 1.96 * se_diff),
+      width = 0.22, linewidth = 0.9, orientation = "y",
+      position = position_dodge(width = 0.52)
+    ) +
+    geom_point(size = 2.6, position = position_dodge(width = 0.52)) +
+    geom_text(
+      aes(x = elpd_diff + 1.96 * se_diff + max_x * 0.02, label = lbl_txt),
+      hjust = 0, size = 3.0, fontface = "bold", show.legend = FALSE,
+      position = position_dodge(width = 0.52)
+    ) +
+    scale_colour_manual(values = model_pal) +
+    scale_x_continuous(
+      limits = c(0, max_x * 1.32),
+      labels = function(x) format(x, big.mark = ",", scientific = FALSE)
+    ) +
+    labs(
+      title = "A. Paired Out-of-Sample Predictive Gain Over Re-estimated Voeten BSV (2017)",
+      subtitle = sub_head,
+      x = expression(Delta * "ELPD"[LOO] ~ "(idealstan minus Voeten BSV 2017; higher = better, 95% CI)"),
+      y = NULL, colour = NULL
+    ) +
+    theme_minimal(base_size = 10.5) +
+    theme(
+      plot.title = element_text(face = "bold", size = 11.5),
+      plot.subtitle = element_text(size = 9.2, colour = "grey30"),
+      legend.position = "top"
+    )
+
+  # Session-by-session paired delta ELPD per vote
+  sess_diff_df <- bind_rows(lapply(cand_keys, function(ck) {
+    tibble(
+      model   = loo_list[[ck]]$model,
+      session = votes$session_num,
+      year    = 1945L + votes$session_num,
+      d_i     = loo_list[[ck]]$elpd_loo_i - bsv_elpd
+    ) %>%
+      group_by(model, session, year) %>%
+      summarise(
+        mean_diff = mean(d_i),
+        se_mean   = sd(d_i) / sqrt(n()),
+        n_votes   = n(),
+        .groups   = "drop"
+      )
+  })) %>%
+    mutate(model = factor(model, levels = c("idealstan RW (MAR)", "idealstan GP (MAR)")))
+
+  n_sess_win_rw <- sum(sess_diff_df$mean_diff[sess_diff_df$model == "idealstan RW (MAR)"] > 0)
+  n_sess_win_gp <- sum(sess_diff_df$mean_diff[sess_diff_df$model == "idealstan GP (MAR)"] > 0)
+  n_sess_tot    <- n_distinct(sess_diff_df$session)
+
+  p_bot <- ggplot(sess_diff_df, aes(x = year, y = mean_diff, colour = model, fill = model)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey45", linewidth = 0.5) +
+    geom_vline(xintercept = 1990, linetype = "dotted", colour = "grey55") +
+    geom_ribbon(aes(ymin = mean_diff - 1.96 * se_mean, ymax = mean_diff + 1.96 * se_mean),
+                alpha = 0.16, colour = NA) +
+    geom_line(linewidth = 0.85, alpha = 0.92) +
+    scale_colour_manual(values = model_pal) +
+    scale_fill_manual(values = model_pal, guide = "none") +
+    labs(
+      title = "B. Session-by-Session Predictive Advantage per Vote (1946-2023)",
+      subtitle = sprintf("Mean delta ELPD_LOO per vote (+/- 95%% CI); RW beats BSV in %d/%d sessions, GP beats BSV in %d/%d sessions",
+                         n_sess_win_rw, n_sess_tot, n_sess_win_gp, n_sess_tot),
+      x = "UNGA Session Year",
+      y = expression("Mean " * Delta * "ELPD"[LOO] ~ "per Vote"),
+      colour = NULL
+    ) +
+    theme_minimal(base_size = 10.5) +
+    theme(
+      plot.title = element_text(face = "bold", size = 11.5),
+      plot.subtitle = element_text(size = 9.2, colour = "grey30"),
+      legend.position = "none"
+    )
+
+  # Combine Top + Bottom cleanly using base grid viewports (zero extra pkg deps)
+  png(file.path(outdir, "fig9_mar_loo_comparison.png"), width = 11.2, height = 8.8, units = "in", res = 220)
+  grid::grid.newpage()
+  grid::pushViewport(grid::viewport(layout = grid::grid.layout(2, 1, heights = grid::unit(c(1.12, 1.0), "null"))))
+  print(p_top, vp = grid::viewport(layout.pos.row = 1, layout.pos.col = 1))
+  print(p_bot, vp = grid::viewport(layout.pos.row = 2, layout.pos.col = 1))
+  dev.off()
+}
+
+# Plot B (fig9b_mar_loo_by_session.png): Raw per-session mean ELPD_LOO per vote across all 3 MAR models
 sess_elpd <- bind_rows(lapply(names(loo_list), function(k) {
   tibble(
     model      = loo_list[[k]]$model,
@@ -454,6 +621,7 @@ sess_elpd <- bind_rows(lapply(names(loo_list), function(k) {
 p_loo <- ggplot(sess_elpd, aes(x = year, y = mean_elpd, colour = model)) +
   geom_line(linewidth = 0.85, alpha = 0.9) +
   geom_vline(xintercept = 1990, linetype = "dotted", colour = "grey55") +
+  scale_colour_manual(values = model_pal) +
   labs(
     title = "Out-of-Sample Predictive Fit by UNGA Session (Exact PSIS-LOO)",
     subtitle = "Mean leave-one-out expected log predictive density per vote on identical MAR roll calls (higher = better)",
@@ -464,5 +632,5 @@ p_loo <- ggplot(sess_elpd, aes(x = year, y = mean_elpd, colour = model)) +
   theme_minimal(base_size = 11) +
   theme(legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig9_mar_loo_by_session.png"), p_loo, width = 10.5, height = 5.4, dpi = 220)
-cat(sprintf("\nSaved PSIS-LOO table and figure to %s/\n", outdir))
+ggsave(file.path(outdir, "fig9b_mar_loo_by_session.png"), p_loo, width = 10.5, height = 5.4, dpi = 220)
+cat(sprintf("\nSaved PSIS-LOO table and figures (fig9_mar_loo_comparison.png, fig9b_mar_loo_by_session.png) to %s/\n", outdir))

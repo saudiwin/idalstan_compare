@@ -115,9 +115,32 @@ add_iso3 <- function(df) {
 summary_files <- list.files(results_dir, pattern = "_summary[.]rds$",
                             full.names = TRUE, recursive = TRUE)
 if (length(summary_files) == 0) stop("No *_summary.rds files found in ", results_dir)
-fits <- map(summary_files, readRDS)
+fits <- map(summary_files, readRDS) %>%
+  keep(~ !identical(.x$settings$spec, "all_abs"))
+
+# Detect re-estimated BSV (2017) MCMC summary if present in results_dir
+bsv_idx <- which(map_chr(fits, ~ .x$settings$time_proc) == "BSV2017_RW")
+has_reest_bsv <- length(bsv_idx) >= 1L
+bsv_key <- if (has_reest_bsv) fits[[bsv_idx[1]]]$run_tag else NULL
+if (has_reest_bsv) {
+  bsv_fit <- fits[[bsv_idx[1]]]
+  ref_base <- bsv_fit$ideal_pts %>%
+    mutate(year = 1945L + session_num) %>%
+    select(ccode, year, ref_ip = ip_median) %>%
+    distinct(ccode, year, .keep_all = TRUE)
+  ref_mu <- mean(ref_base$ref_ip, na.rm = TRUE)
+  ref_sd <- sd(ref_base$ref_ip, na.rm = TRUE)
+  cat("Aligning all idealstan scores to RE-ESTIMATED Voeten BSV (2017) MCMC scale (1946-2023).\n")
+} else {
+  ref_base <- voe_base %>% rename(ref_ip = voeten_ip)
+  ref_mu <- voe_mu
+  ref_sd <- voe_sd
+}
 
 make_label <- function(s) {
+  if (identical(s$time_proc, "BSV2017_RW")) {
+    return("Re-estimated Voeten BSV (2017)")
+  }
   spec_lbl <- recode(
     s$spec,
     mar                  = "Observed only (MAR)",
@@ -154,13 +177,25 @@ for (f in fits) {
     select(ccode, year, ip_median) %>%
     distinct(ccode, year, .keep_all = TRUE)
 
-  matched <- inner_join(ip_df, voe_base, by = c("ccode", "year"))
-  r_sign <- sign(cor(matched$ip_median, matched$voeten_ip))
+  if (identical(s$time_proc, "BSV2017_RW")) {
+    ip_bsv <- ip_df %>% rename(ip = ip_median)
+    score_series[[f$run_tag]] <- list(
+      key = f$run_tag, label = make_label(s),
+      category = "Benchmark", time_proc = s$time_proc,
+      spec = "bsv2017", discrim_corr = FALSE,
+      panel_cc  = ip_bsv,
+      panel_iso = add_iso3(ip_bsv)
+    )
+    next
+  }
+
+  matched <- inner_join(ip_df, ref_base, by = c("ccode", "year"))
+  r_sign <- sign(cor(matched$ip_median, matched$ref_ip))
   mu_est <- mean(matched$ip_median, na.rm = TRUE)
   sd_est <- sd(matched$ip_median, na.rm = TRUE)
 
   ip_std <- ip_df %>%
-    mutate(ip = voe_mu + voe_sd * (r_sign * (ip_median - mu_est) / sd_est)) %>%
+    mutate(ip = ref_mu + ref_sd * (r_sign * (ip_median - mu_est) / sd_est)) %>%
     select(ccode, year, ip)
 
   score_series[[f$run_tag]] <- list(
@@ -174,7 +209,15 @@ for (f in fits) {
 }
 
 ordered_keys_all <- c(
-  "original", "voeten_2020", "voeten_2025",
+  "original", "unga_full_bsv2017_mar_mcmc", "voeten_2020", "voeten_2025",
+  "unga_full_grmmix_mar_indep_gp_mcmc",
+  "unga_full_grmmix_strict_strategic_indep_gp_mcmc",
+  "unga_full_grmmix_strict_strategic_corr_gp_mcmc",
+  "unga_full_grmmix_strategic_abs_corr_gp_mcmc",
+  "unga_full_grmmix_all_abs_indep_gp_mcmc",
+  "unga_full_grmmix_all_abs_corr_gp_mcmc",
+  "unga_full_grmmix_mar_indep_rw_mcmc",
+  "unga_full_grmmix_strict_strategic_indep_rw_mcmc",
   "unga_full_grmmix_mar_indep_gp_pf",
   "unga_full_grmmix_strict_strategic_indep_gp_pf",
   "unga_full_grmmix_strict_strategic_corr_gp_pf",
@@ -591,7 +634,8 @@ compute_h2_sponsor_sd <- function(df, panel_iso) {
   }
   out
 }
-h2_voe_sd <- compute_h2_sponsor_sd(kn_h2_raw, score_series[["voeten_2020"]]$panel_iso)
+knapp_ref_key <- if (has_reest_bsv) bsv_key else "voeten_2020"
+h2_voe_sd <- compute_h2_sponsor_sd(kn_h2_raw, score_series[[knapp_ref_key]]$panel_iso)
 h2_scale_factor <- sd(kn_h2_raw$ideal_p, na.rm = TRUE) / sd(h2_voe_sd, na.rm = TRUE)
 
 # --- H1 (Section 9): Dyadic UNSC co-authorship probit selection ---
@@ -615,10 +659,10 @@ kn_h1_raw <- read_excel(file.path(rep_base, "knapp_2025/Data_H1.xlsx")) %>%
   na.omit() %>%
   separate(pair, into = c("iso1", "iso2"), sep = "_", remove = FALSE)
 
-# Scale factor aligning Voeten_2020 dyadic abs_diff to Knapp's published H1 ideal_p_diff SD
+# Scale factor aligning benchmark dyadic abs_diff to Knapp's published H1 ideal_p_diff SD
 h1_voe_tmp <- kn_h1_raw %>%
-  left_join(score_series[["voeten_2020"]]$panel_iso %>% rename(ip1 = ip), by = c("iso1" = "iso3", "year" = "year")) %>%
-  left_join(score_series[["voeten_2020"]]$panel_iso %>% rename(ip2 = ip), by = c("iso2" = "iso3", "year" = "year")) %>%
+  left_join(score_series[[knapp_ref_key]]$panel_iso %>% rename(ip1 = ip), by = c("iso1" = "iso3", "year" = "year")) %>%
+  left_join(score_series[[knapp_ref_key]]$panel_iso %>% rename(ip2 = ip), by = c("iso2" = "iso3", "year" = "year")) %>%
   mutate(d_voe = abs(ip1 - ip2))
 h1_scale_factor <- sd(h1_voe_tmp$ideal_p_diff, na.rm = TRUE) / sd(h1_voe_tmp$d_voe, na.rm = TRUE)
 
@@ -753,16 +797,21 @@ write_csv(all_res, file.path(outdir, "replication_open5_all_models.csv"))
 # ==============================================================================
 # PLOTS: Per-paper Coefficient Comparisons + Cross-paper t/z-stat Heatmap
 # ==============================================================================
-# By default, show Original Published (Voeten/Bailey) + GP models excluding
-# all_abs and all_abs + corr (set PLOT_ALL_MODELS=1 to plot every model).
+# By default, show Original Published + Re-estimated Voeten BSV (2017) + GP models
+# excluding all_abs and all_abs + corr (set PLOT_ALL_MODELS=1 to plot every model).
 plot_all_models <- tolower(Sys.getenv("PLOT_ALL_MODELS", "0")) %in% c("1", "true", "yes")
 filter_plot_df <- function(df) {
   if (plot_all_models) return(df)
-  df %>% filter(spec == "original" | (time_proc == "GP" & spec != "all_abs"))
+  if (has_reest_bsv) {
+    df %>% filter(spec %in% c("original", "bsv2017") | (time_proc == "GP" & spec != "all_abs"))
+  } else {
+    df %>% filter(spec == "original" | (time_proc == "GP" & spec != "all_abs"))
+  }
 }
 
 preferred_order <- c(
   "Original Published (Voeten/Bailey)",
+  "Re-estimated Voeten BSV (2017)",
   "Voeten/Bailey (Apr 2020, 1946-2019)",
   "Voeten/Bailey (FP 2025, 1946-2025)",
   "idealstan: Observed only (MAR) (GP)",
@@ -782,12 +831,14 @@ make_color_group <- function(df) {
       score_label = factor(score_label, levels = label_levels),
       grp = case_when(
         spec %in% c("original", "voeten") ~ "Published Voeten/Bailey",
+        spec == "bsv2017"                 ~ "Re-estimated Voeten BSV (2017)",
         spec == "mar"                     ~ "idealstan: MAR (Observed only)",
         spec == "strict_strategic_abs"    ~ "idealstan: Strict Same-Day Strategic",
         TRUE                              ~ "idealstan: Strategic (drop Art.19/instab.)"
       ),
       grp = factor(grp, levels = c(
         "Published Voeten/Bailey",
+        "Re-estimated Voeten BSV (2017)",
         "idealstan: MAR (Observed only)",
         "idealstan: Strict Same-Day Strategic",
         "idealstan: Strategic (drop Art.19/instab.)"
@@ -797,6 +848,7 @@ make_color_group <- function(df) {
 
 pal <- c(
   "Published Voeten/Bailey"                    = "#1b1b1b",
+  "Re-estimated Voeten BSV (2017)"             = "#6b46c1",
   "idealstan: MAR (Observed only)"             = "#2b6cb0",
   "idealstan: Strict Same-Day Strategic"       = "#2f855a",
   "idealstan: Strategic (drop Art.19/instab.)" = "#c53030"
@@ -810,11 +862,12 @@ g4 <- res_p4 %>% make_color_group() %>%
   geom_point(size = 2.4) +
   facet_wrap(~ model, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
+  guides(colour = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(title = "Paper 4: Van Coppenolle (2025, Climate Policy) — Geopolitical Peer Effects on NDC Ambition (IV)",
        subtitle = "Spatial SLX lag built from 1 - |IP_i - IP_j|; 95% conventional CIs",
        x = "Coefficient on Geopolitical-Affinity Peer Lag (Initial NDC)", y = NULL, colour = NULL) +
   theme_minimal(base_size = 10) + theme(legend.position = "bottom")
-ggsave(file.path(outdir, "fig_rep4_vancoppenolle2025.png"), g4, width = 11.5, height = 4.2, dpi = 200)
+ggsave(file.path(outdir, "fig_rep4_vancoppenolle2025.png"), g4, width = 11.8, height = 4.7, dpi = 200)
 
 # Plot 5: Dimant et al. (2024)
 g5 <- res_p5 %>% mutate(panel_lbl = paste0(model, "\n[", term, "]")) %>% make_color_group() %>%
@@ -824,11 +877,12 @@ g5 <- res_p5 %>% mutate(panel_lbl = paste0(model, "\n[", term, "]")) %>% make_co
   geom_point(size = 2.4) +
   facet_wrap(~ panel_lbl, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
+  guides(colour = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(title = "Paper 5: Dimant, Krieger, & Meierrieks (2024, Economic Journal) — US Military Aid & Terrorism (Control)",
        subtitle = "2SLS with Country & Year FE, country-clustered 95% CIs",
        x = "2SLS Coefficient", y = NULL, colour = NULL) +
   theme_minimal(base_size = 10) + theme(legend.position = "bottom")
-ggsave(file.path(outdir, "fig_rep5_dimant2024.png"), g5, width = 11.5, height = 5.6, dpi = 200)
+ggsave(file.path(outdir, "fig_rep5_dimant2024.png"), g5, width = 11.8, height = 6.2, dpi = 200)
 
 # Plot 6: Smidt et al. (2024)
 g6 <- res_p6 %>% mutate(panel_lbl = paste0(model, "\n[", term, "]")) %>% make_color_group() %>%
@@ -838,11 +892,12 @@ g6 <- res_p6 %>% mutate(panel_lbl = paste0(model, "\n[", term, "]")) %>% make_co
   geom_point(size = 2.4) +
   facet_wrap(~ panel_lbl, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
+  guides(colour = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(title = "Paper 6: Smidt, Ruhe, & Otto (2024, JPR) — Peacekeeping HR Mandates & Ability (Control)",
        subtitle = "Swamy-Arora RE-GLS with mission-clustered robust 95% CIs (N = 1,223 mission-months)",
        x = "RE-GLS Coefficient", y = NULL, colour = NULL) +
   theme_minimal(base_size = 10) + theme(legend.position = "bottom")
-ggsave(file.path(outdir, "fig_rep6_smidt2024.png"), g6, width = 11.5, height = 5.6, dpi = 200)
+ggsave(file.path(outdir, "fig_rep6_smidt2024.png"), g6, width = 11.8, height = 6.2, dpi = 200)
 
 # Plot 7: Knapp (2025)
 g7 <- res_p7 %>% mutate(panel_lbl = paste0(model, "\n[", term, "]")) %>% make_color_group() %>%
@@ -852,11 +907,12 @@ g7 <- res_p7 %>% mutate(panel_lbl = paste0(model, "\n[", term, "]")) %>% make_co
   geom_point(size = 2.4) +
   facet_wrap(~ panel_lbl, scales = "free_x", ncol = 3) +
   scale_colour_manual(values = pal) +
+  guides(colour = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(title = "Paper 7: Knapp (2025, RIO) — Twin Diplomacy at the UNSC (H1 & H2 Control)",
        subtitle = "Mixed-effects probit/NegBin (H1) & logit (H2), 95% CIs (recomputed scores matched to Knapp scale)",
        x = "Coefficient on UNGA Ideal Point Control", y = NULL, colour = NULL) +
   theme_minimal(base_size = 10) + theme(legend.position = "bottom")
-ggsave(file.path(outdir, "fig_rep7_knapp2025.png"), g7, width = 13, height = 5.8, dpi = 200)
+ggsave(file.path(outdir, "fig_rep7_knapp2025.png"), g7, width = 13.2, height = 6.4, dpi = 200)
 
 # Plot 8: Lu et al. (2026)
 g8 <- res_p8 %>% filter(model %in% c("T2 C1: PTA Formation (Breadth)", "T2 C3: Breadth Change (d_breadth)",
@@ -868,11 +924,12 @@ g8 <- res_p8 %>% filter(model %in% c("T2 C1: PTA Formation (Breadth)", "T2 C3: B
   geom_point(size = 2.4) +
   facet_wrap(~ model, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
+  guides(colour = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(title = "Paper 8: Lu et al. (2026, geo-pta) — Geopolitical Distance & PTA Design (Main IV)",
        subtitle = "Origin-year & destination-year FE, pair-clustered 95% CIs",
        x = "Coefficient on Dyadic UNGA Ideal Point Distance (|IP_o - IP_d|)", y = NULL, colour = NULL) +
   theme_minimal(base_size = 10) + theme(legend.position = "bottom")
-ggsave(file.path(outdir, "fig_rep8_lu2026.png"), g8, width = 11.5, height = 5.6, dpi = 200)
+ggsave(file.path(outdir, "fig_rep8_lu2026.png"), g8, width = 11.8, height = 6.2, dpi = 200)
 
 # Cross-paper t/z-statistic stability heatmap
 key_tests <- bind_rows(
@@ -926,5 +983,5 @@ g_ov <- ggplot(key_tests, aes(x = test, y = score_label_plot, fill = sig_cat)) +
   theme_minimal(base_size = 10) +
   theme(axis.text.x = element_text(angle = 22, hjust = 1), legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig_rep_open5_overview_tstats.png"), g_ov, width = 13.5, height = 4.8, dpi = 200)
+ggsave(file.path(outdir, "fig_rep_open5_overview_tstats.png"), g_ov, width = 13.8, height = 5.3, dpi = 200)
 cat(sprintf("\nAll 5 open-archive replication tables and plots written to %s/\n", outdir))

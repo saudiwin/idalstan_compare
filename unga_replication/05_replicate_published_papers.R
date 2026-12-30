@@ -65,7 +65,30 @@ if (length(summary_files) == 0) stop("No *_summary.rds files found in ", results
 
 fits <- map(summary_files, readRDS)
 
+# Detect re-estimated BSV (2017) MCMC summary if present in results_dir
+bsv_idx <- which(map_chr(fits, ~ .x$settings$time_proc) == "BSV2017_RW")
+has_reest_bsv <- length(bsv_idx) >= 1L
+if (has_reest_bsv) {
+  bsv_fit <- fits[[bsv_idx[1]]]
+  ref_base <- bsv_fit$ideal_pts %>%
+    mutate(year = 1945L + session_num) %>%
+    select(ccode, year, ref_ip = ip_median) %>%
+    distinct(ccode, year, .keep_all = TRUE)
+  ref_mu <- mean(ref_base$ref_ip, na.rm = TRUE)
+  ref_sd <- sd(ref_base$ref_ip, na.rm = TRUE)
+  ref_scale_lbl <- "Re-estimated Voeten BSV (2017) scale"
+  cat("Aligning all idealstan scores to RE-ESTIMATED Voeten BSV (2017) MCMC scale (1946-2023).\n")
+} else {
+  ref_base <- voe_base %>% rename(ref_ip = voeten_ip)
+  ref_mu <- voe_mu
+  ref_sd <- voe_sd
+  ref_scale_lbl <- "Voeten scale"
+}
+
 make_label <- function(s) {
+  if (identical(s$time_proc, "BSV2017_RW")) {
+    return("Re-estimated Voeten BSV (2017)")
+  }
   spec_lbl <- recode(
     s$spec,
     mar                  = "Observed only (MAR)",
@@ -79,12 +102,12 @@ make_label <- function(s) {
   paste0("idealstan: ", spec_lbl, corr_lbl, " (", tp_lbl, ")")
 }
 
-# Build standardized panel (ccode, year -> ip_std on Voeten's exact 1946-2019 mean/SD)
+# Build standardized panel (ccode, year -> ip aligned to reference mean/SD)
 score_series <- list()
 
 score_series[["voeten_2020"]] <- list(
   key      = "voeten_2020",
-  label    = "Voeten/Bailey (Apr 2020, recomputed)",
+  label    = "Voeten/Bailey (Apr 2020, published)",
   category = "Benchmark",
   time_proc = "Voeten",
   spec     = "voeten",
@@ -99,14 +122,27 @@ for (f in fits) {
     select(ccode, year, ip_median) %>%
     distinct(ccode, year, .keep_all = TRUE)
 
-  # Standardize over the exact 1946-2019 country-sessions matched to Voeten
-  matched <- inner_join(ip_df, voe_base, by = c("ccode", "year"))
-  r_sign <- sign(cor(matched$ip_median, matched$voeten_ip))
+  if (identical(s$time_proc, "BSV2017_RW")) {
+    score_series[[f$run_tag]] <- list(
+      key          = f$run_tag,
+      label        = make_label(s),
+      category     = "Benchmark",
+      time_proc    = s$time_proc,
+      spec         = "bsv2017",
+      discrim_corr = FALSE,
+      panel        = ip_df %>% rename(ip = ip_median)
+    )
+    next
+  }
+
+  # Standardize over country-sessions matched to active reference (Re-estimated BSV or Voeten)
+  matched <- inner_join(ip_df, ref_base, by = c("ccode", "year"))
+  r_sign <- sign(cor(matched$ip_median, matched$ref_ip))
   mu_est <- mean(matched$ip_median, na.rm = TRUE)
   sd_est <- sd(matched$ip_median, na.rm = TRUE)
 
   ip_std <- ip_df %>%
-    mutate(ip = voe_mu + voe_sd * (r_sign * (ip_median - mu_est) / sd_est)) %>%
+    mutate(ip = ref_mu + ref_sd * (r_sign * (ip_median - mu_est) / sd_est)) %>%
     select(ccode, year, ip)
 
   score_series[[f$run_tag]] <- list(
@@ -124,7 +160,16 @@ for (f in fits) {
 # Desired display order for tables & plots
 ordered_keys <- c(
   "original",
+  "unga_full_bsv2017_mar_mcmc",
   "voeten_2020",
+  "unga_full_grmmix_mar_indep_gp_mcmc",
+  "unga_full_grmmix_strict_strategic_indep_gp_mcmc",
+  "unga_full_grmmix_strict_strategic_corr_gp_mcmc",
+  "unga_full_grmmix_strategic_abs_corr_gp_mcmc",
+  "unga_full_grmmix_all_abs_indep_gp_mcmc",
+  "unga_full_grmmix_all_abs_corr_gp_mcmc",
+  "unga_full_grmmix_mar_indep_rw_mcmc",
+  "unga_full_grmmix_strict_strategic_indep_rw_mcmc",
   "unga_full_grmmix_mar_indep_gp_pf",
   "unga_full_grmmix_strict_strategic_indep_gp_pf",
   "unga_full_grmmix_strict_strategic_corr_gp_pf",
@@ -487,17 +532,22 @@ write_csv(all_res, file.path(outdir, "replication_all_models.csv"))
 # ==============================================================================
 # PLOTS: Coefficient & Inference Comparison Plots across All Three Papers
 # ==============================================================================
-# By default, show Original Published (Voeten/Bailey) + GP models excluding
-# all_abs and all_abs + corr (set PLOT_ALL_MODELS=1 to plot every model).
+# By default, show Re-estimated Voeten BSV (2017) (or Original Published if BSV
+# is absent) + GP models excluding all_abs and all_abs + corr (set PLOT_ALL_MODELS=1 for all).
 plot_all_models <- tolower(Sys.getenv("PLOT_ALL_MODELS", "0")) %in% c("1", "true", "yes")
 filter_plot_df <- function(df) {
   if (plot_all_models) return(df)
-  df %>% filter(spec == "original" | (time_proc == "GP" & spec != "all_abs"))
+  if (has_reest_bsv) {
+    df %>% filter(spec %in% c("original", "bsv2017") | (time_proc == "GP" & spec != "all_abs"))
+  } else {
+    df %>% filter(spec == "original" | (time_proc == "GP" & spec != "all_abs"))
+  }
 }
 
 preferred_order <- c(
   "Original Published (Voeten/Bailey)",
-  "Voeten/Bailey (Apr 2020, recomputed)",
+  "Re-estimated Voeten BSV (2017)",
+  "Voeten/Bailey (Apr 2020, published)",
   "idealstan: Observed only (MAR) (GP)",
   "idealstan: Strict same-day strategic (GP)",
   "idealstan: Strict same-day strategic + corr (GP)",
@@ -515,12 +565,14 @@ make_color_group <- function(df) {
       score_label = factor(score_label, levels = label_levels),
       grp = case_when(
         spec %in% c("original", "voeten") ~ "Published Voeten/Bailey",
+        spec == "bsv2017"                 ~ "Re-estimated Voeten BSV (2017)",
         spec == "mar"                     ~ "idealstan: MAR (Observed only)",
         spec == "strict_strategic_abs"    ~ "idealstan: Strict Same-Day Strategic",
         TRUE                              ~ "idealstan: Strategic (drop Art.19/instab.)"
       ),
       grp = factor(grp, levels = c(
         "Published Voeten/Bailey",
+        "Re-estimated Voeten BSV (2017)",
         "idealstan: MAR (Observed only)",
         "idealstan: Strict Same-Day Strategic",
         "idealstan: Strategic (drop Art.19/instab.)"
@@ -530,6 +582,7 @@ make_color_group <- function(df) {
 
 pal <- c(
   "Published Voeten/Bailey"                    = "#1b1b1b",
+  "Re-estimated Voeten BSV (2017)"             = "#6b46c1",
   "idealstan: MAR (Observed only)"             = "#2b6cb0",
   "idealstan: Strict Same-Day Strategic"       = "#2f855a",
   "idealstan: Strategic (drop Art.19/instab.)" = "#c53030"
@@ -555,15 +608,16 @@ g1 <- ggplot(p1_df, aes(x = estimate, y = score_label, colour = grp)) +
   geom_point(size = 2.4) +
   facet_wrap(~ panel_lbl, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
+  guides(colour = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(
     title = "Paper 1: Destradi & Vullers (2024, RIO) — Populism & UNGA Ideal Points (DV)",
-    subtitle = "Thick bars = 95% CI using paper's conventional FE SEs; thin bars = country-clustered 95% CIs (scores on Voeten scale)",
-    x = "Estimated Effect on UNGA Ideal Point (Voeten SD Units)", y = NULL, colour = NULL
+    subtitle = sprintf("Thick bars = 95%% CI using paper's conventional FE SEs; thin bars = country-clustered 95%% CIs (%s)", ref_scale_lbl),
+    x = "Estimated Effect on UNGA Ideal Point (BSV SD Units)", y = NULL, colour = NULL
   ) +
   theme_minimal(base_size = 10) +
   theme(legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig_rep1_destradi2024.png"), g1, width = 11.5, height = 5.6, dpi = 200)
+ggsave(file.path(outdir, "fig_rep1_destradi2024.png"), g1, width = 11.8, height = 6.2, dpi = 200)
 
 # Plot 2: Von Borzyskowski & Vabulas (2019) — Table 1 Models 3 & 4
 p2_df <- res_p2 %>% make_color_group()
@@ -575,6 +629,7 @@ g2 <- ggplot(p2_df, aes(x = estimate, y = score_label, colour = grp)) +
   geom_point(size = 2.5) +
   facet_wrap(~ model, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
+  guides(colour = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(
     title = "Paper 2: Von Borzyskowski & Vabulas (2019, RIO) — IGO Withdrawals (IV)",
     subtitle = "Log-odds effect of Preference Divergence from IGO Mean (t-1); 95% CIs clustered by IGO",
@@ -583,7 +638,7 @@ g2 <- ggplot(p2_df, aes(x = estimate, y = score_label, colour = grp)) +
   theme_minimal(base_size = 10) +
   theme(legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig_rep2_vonborzyskowski2019.png"), g2, width = 11, height = 4.2, dpi = 200)
+ggsave(file.path(outdir, "fig_rep2_vonborzyskowski2019.png"), g2, width = 11.5, height = 4.7, dpi = 200)
 
 # Plot 3: Kaya & Woo (2022) — 2015 & 2018 AIIB Voting Shares + Membership Selection
 p3_df <- res_p3 %>%
@@ -599,6 +654,7 @@ g3 <- ggplot(p3_df, aes(x = estimate, y = score_label, colour = grp)) +
   geom_point(size = 2.5) +
   facet_wrap(~ panel_lbl, scales = "free_x", ncol = 2) +
   scale_colour_manual(values = pal) +
+  guides(colour = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(
     title = "Paper 3: Kaya & Woo (2022, RIO) — China & AIIB Voting Shares (IV)",
     subtitle = "OLS effect of UNGA Ideal Point Distance on AIIB Share Ratio (DVratio); HC1 robust 95% CIs",
@@ -607,7 +663,7 @@ g3 <- ggplot(p3_df, aes(x = estimate, y = score_label, colour = grp)) +
   theme_minimal(base_size = 10) +
   theme(legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig_rep3_kayawoo2022.png"), g3, width = 11.5, height = 5.6, dpi = 200)
+ggsave(file.path(outdir, "fig_rep3_kayawoo2022.png"), g3, width = 11.8, height = 6.2, dpi = 200)
 
 # Plot 4: Cross-paper t/z-statistic heatmap / comparison across key tests
 key_tests <- bind_rows(
@@ -650,6 +706,6 @@ g4 <- ggplot(key_tests, aes(x = test, y = score_label, fill = sig_cat)) +
   theme_minimal(base_size = 10) +
   theme(axis.text.x = element_text(angle = 20, hjust = 1), legend.position = "bottom")
 
-ggsave(file.path(outdir, "fig_rep_overview_tstats.png"), g4, width = 12, height = 4.6, dpi = 200)
+ggsave(file.path(outdir, "fig_rep_overview_tstats.png"), g4, width = 12.2, height = 5.1, dpi = 200)
 
 cat(sprintf("\nAll replication tables and plots written to %s/\n", outdir))

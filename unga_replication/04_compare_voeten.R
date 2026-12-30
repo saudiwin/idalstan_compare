@@ -39,18 +39,55 @@ cat(sprintf("Found %d model summaries in %s\n", length(summary_files), results_d
 fits_all <- map(summary_files, readRDS)
 names(fits_all) <- map_chr(fits_all, "run_tag")
 
-# Optionally restrict plots to GP models excluding all_abs / all_abs + corr
+# Optionally restrict plotted idealstan models to GP models excluding all_abs / all_abs + corr
 gp_main_only <- tolower(Sys.getenv("PLOT_GP_MAIN_ONLY", "1")) %in% c("1", "true", "yes")
-fits <- if (gp_main_only) {
-  keep_idx <- map_lgl(fits_all, ~ .x$settings$time_proc == "GP" && .x$settings$spec != "all_abs")
-  cat(sprintf("Filtering figures to %d GP models (excluding RW and all_abs specifications)\n", sum(keep_idx)))
-  fits_all[keep_idx]
+
+# Detect re-estimated BSV (2017) MCMC fit to use as primary reference benchmark
+bsv_override <- Sys.getenv("BSV_SUMMARY", unset = "")
+bsv_fit <- NULL
+if (nzchar(bsv_override) && file.exists(bsv_override)) {
+  bsv_fit <- readRDS(bsv_override)
 } else {
-  fits_all
+  bsv_idx <- which(map_chr(fits_all, ~ .x$settings$time_proc) == "BSV2017_RW")
+  if (length(bsv_idx) >= 1L) bsv_fit <- fits_all[[bsv_idx[1]]]
+}
+
+use_reest_bsv <- !is.null(bsv_fit)
+if (use_reest_bsv) {
+  ref_scores <- bsv_fit$ideal_pts %>%
+    transmute(country_id, session_num, ref_ip = ip_median) %>%
+    distinct(country_id, session_num, .keep_all = TRUE)
+  ref_span   <- sprintf("%d-%d", 1945L + min(ref_scores$session_num), 1945L + max(ref_scores$session_num))
+  ref_short  <- "Re-estimated Voeten BSV (2017)"
+  ref_series <- sprintf("Re-estimated Voeten BSV (2017) (%s)", ref_span)
+  cat(sprintf("Benchmarking all models against RE-ESTIMATED BSV (2017) MCMC (%s, N = %s country-sessions)\n",
+              ref_span, format(nrow(ref_scores), big.mark = ",")))
+} else {
+  ref_scores <- bundle$voeten_scores %>%
+    transmute(country_id, session_num, ref_ip = voeten_ip) %>%
+    distinct(country_id, session_num, .keep_all = TRUE)
+  ref_span   <- "1946-2019"
+  ref_short  <- "Published Voeten/Bailey"
+  ref_series <- "Published Voeten/Bailey (1946-2019)"
+  cat(sprintf("Benchmarking all models against PUBLISHED Voeten/Bailey Apr 2020 (%s, N = %s country-sessions)\n",
+              ref_span, format(nrow(ref_scores), big.mark = ",")))
+}
+
+# Candidate idealstan models for plotting (exclude BSV benchmark from candidate series)
+fits_candidates <- fits_all[map_chr(fits_all, ~ .x$settings$time_proc) != "BSV2017_RW"]
+fits <- if (gp_main_only) {
+  keep_idx <- map_lgl(fits_candidates, ~ .x$settings$time_proc == "GP" && .x$settings$spec != "all_abs")
+  cat(sprintf("Filtering figures to %d GP models (excluding RW and all_abs specifications)\n", sum(keep_idx)))
+  fits_candidates[keep_idx]
+} else {
+  fits_candidates
 }
 
 # Clean display labels
 make_label <- function(s) {
+  if (identical(s$time_proc, "BSV2017_RW")) {
+    return("Re-estimated Voeten BSV (2017) Probit RW (MAR)")
+  }
   spec_lbl <- recode(
     s$spec,
     mar                  = "Observed only (MAR)",
@@ -65,30 +102,64 @@ make_label <- function(s) {
   paste0(spec_lbl, corr_lbl, " (", tp_lbl, ")", era_lbl)
 }
 
+# Compute benchmark metrics of any fit against ref_scores
+compute_ref_metrics <- function(f, ref_df) {
+  if (is.null(f$ideal_pts) || !("session_num" %in% names(f$ideal_pts))) return(NULL)
+  comp <- f$ideal_pts %>%
+    inner_join(ref_df, by = c("country_id", "session_num"))
+  if (nrow(comp) <= 10) return(NULL)
+  cor_p <- cor(comp$ip_median, comp$ref_ip, method = "pearson")
+  cor_s <- cor(comp$ip_median, comp$ref_ip, method = "spearman")
+  z_est <- as.numeric(scale(comp$ip_median))
+  z_ref <- as.numeric(scale(comp$ref_ip))
+  rmse_z <- sqrt(mean((z_est - sign(cor_p) * z_ref)^2))
+  by_session <- comp %>%
+    group_by(session_num) %>%
+    summarise(
+      n_countries  = n(),
+      cor_pearson  = cor(ip_median, ref_ip),
+      cor_spearman = cor(ip_median, ref_ip, method = "spearman"),
+      .groups = "drop"
+    )
+  list(
+    n_matched         = nrow(comp),
+    cor_pearson       = cor_p,
+    cor_spearman      = cor_s,
+    rmse_standardized = rmse_z,
+    median_session_r  = median(by_session$cor_pearson, na.rm = TRUE),
+    min_session_r     = min(by_session$cor_pearson, na.rm = TRUE),
+    by_session        = by_session
+  )
+}
+
 # ------------------------------------------------------------------------------
-# 1. Master benchmark table
+# 1. Master benchmark table (against primary ref_scores + published Voeten audit)
 # ------------------------------------------------------------------------------
 master_tbl <- map_dfr(fits_all, function(f) {
   s <- f$settings
-  vm <- f$voeten_metrics
+  rm_ref <- compute_ref_metrics(f, ref_scores)
+  vm_pub <- f$voeten_metrics
   rho <- f$discrim_rho
   tibble(
     run_tag          = f$run_tag,
     label            = make_label(s),
+    benchmark_ref    = ref_short,
     era              = s$era,
     method           = s$fit_method,
     time_proc        = s$time_proc,
     spec             = s$spec,
     discrim_corr     = s$discrim_corr,
-    discrim_bound    = s$discrim_bound,
+    discrim_bound    = if (!is.null(s$discrim_bound)) s$discrim_bound else NA_real_,
     const_type       = if (!is.null(s$const_type)) s$const_type else "persons",
     elapsed_min      = f$diagnostics$elapsed_sec / 60,
-    n_matched_voeten = if (!is.null(vm)) vm$n_matched else NA_integer_,
-    cor_pearson      = if (!is.null(vm)) vm$cor_pearson else NA_real_,
-    cor_spearman     = if (!is.null(vm)) vm$cor_spearman else NA_real_,
-    median_sess_r    = if (!is.null(vm)) vm$median_session_r else NA_real_,
-    min_sess_r       = if (!is.null(vm)) vm$min_session_r else NA_real_,
-    rmse_std         = if (!is.null(vm)) vm$rmse_standardized else NA_real_,
+    n_matched_ref    = if (!is.null(rm_ref)) rm_ref$n_matched else NA_integer_,
+    cor_pearson      = if (!is.null(rm_ref)) rm_ref$cor_pearson else NA_real_,
+    cor_spearman     = if (!is.null(rm_ref)) rm_ref$cor_spearman else NA_real_,
+    median_sess_r    = if (!is.null(rm_ref)) rm_ref$median_session_r else NA_real_,
+    min_sess_r       = if (!is.null(rm_ref)) rm_ref$min_session_r else NA_real_,
+    rmse_std         = if (!is.null(rm_ref)) rm_ref$rmse_standardized else NA_real_,
+    cor_pub_voeten   = if (!is.null(vm_pub)) vm_pub$cor_pearson else NA_real_,
+    spearman_pub_voe = if (!is.null(vm_pub)) vm_pub$cor_spearman else NA_real_,
     rho_median       = if (!is.null(rho)) rho$`Posterior Median`[1] else NA_real_,
     rho_lo05         = if (!is.null(rho)) rho$`Low Posterior Interval`[1] else NA_real_,
     rho_hi95         = if (!is.null(rho)) rho$`High Posterior Interval`[1] else NA_real_,
@@ -97,18 +168,19 @@ master_tbl <- map_dfr(fits_all, function(f) {
 }) %>%
   arrange(era, time_proc, spec, discrim_corr)
 
-cat("\n=== MASTER COMPARISON TABLE ===\n")
+cat(sprintf("\n=== MASTER COMPARISON TABLE (Benchmark: %s, %s) ===\n", ref_short, ref_span))
 print(master_tbl %>% select(label, method, elapsed_min, cor_pearson, cor_spearman,
-                            median_sess_r, rmse_std, rho_median, rho_lo05, rho_hi95),
-      n = 50, width = 140)
+                            median_sess_r, rmse_std, cor_pub_voeten, rho_median, max_rhat),
+      n = 50, width = 160)
 write_csv(master_tbl, file.path(plots_dir, "model_comparison_summary.csv"))
 
 # ------------------------------------------------------------------------------
-# 2. Plot 1: Session-by-session correlation with published Voeten/Bailey scores
+# 2. Plot 1: Session-by-session correlation with benchmark scores
 # ------------------------------------------------------------------------------
 sess_df <- map_dfr(fits, function(f) {
-  if (is.null(f$voeten_metrics)) return(NULL)
-  f$voeten_metrics$by_session %>%
+  rm_ref <- compute_ref_metrics(f, ref_scores)
+  if (is.null(rm_ref)) return(NULL)
+  rm_ref$by_session %>%
     mutate(
       run_tag = f$run_tag,
       label   = make_label(f$settings),
@@ -122,10 +194,10 @@ if (nrow(sess_df) > 0) {
     geom_hline(yintercept = 0.90, linetype = "dashed", colour = "grey50", linewidth = 0.4) +
     scale_y_continuous(limits = c(min(0.65, min(sess_df$cor_pearson, na.rm = TRUE) - 0.02), 1.0)) +
     labs(
-      title = "Within-Session Agreement with Published Bailey/Strezhnev/Voeten Ideal Points",
-      subtitle = "Pearson r by UNGA session (1946-2019), ordinal GRM models in idealstan 1.1",
+      title = sprintf("Within-Session Agreement with %s Ideal Points", ref_short),
+      subtitle = sprintf("Pearson r by UNGA session (%s), ordinal GRM models in idealstan 1.1", ref_span),
       x = "UNGA Session Year",
-      y = "Pearson r with Voeten/Bailey Ideal Points",
+      y = sprintf("Pearson r with %s Ideal Points", ref_short),
       colour = "Model Specification"
     ) +
     theme_minimal(base_size = 11) +
@@ -136,18 +208,18 @@ if (nrow(sess_df) > 0) {
 }
 
 # ------------------------------------------------------------------------------
-# 3. Plot 2: Standardized scatter against published Voeten/Bailey scores
+# 3. Plot 2: Standardized scatter against benchmark scores
 # ------------------------------------------------------------------------------
 scatter_df <- map_dfr(fits, function(f) {
   if (is.null(f$ideal_pts) || !("session_num" %in% names(f$ideal_pts))) return(NULL)
   f$ideal_pts %>%
-    inner_join(bundle$voeten_scores %>% select(country_id, session_num, voeten_ip),
-               by = c("country_id", "session_num")) %>%
+    inner_join(ref_scores, by = c("country_id", "session_num")) %>%
     mutate(
       label   = make_label(f$settings),
       z_est   = as.numeric(scale(ip_median)),
-      z_voe   = as.numeric(scale(voeten_ip)),
-      r_val   = cor(ip_median, voeten_ip)
+      z_ref   = as.numeric(scale(ref_ip)),
+      r_val   = cor(ip_median, ref_ip),
+      rho_val = cor(ip_median, ref_ip, method = "spearman")
     ) %>%
     mutate(z_est = sign(r_val) * z_est)
 })
@@ -155,19 +227,20 @@ scatter_df <- map_dfr(fits, function(f) {
 if (nrow(scatter_df) > 0) {
   r_ann <- scatter_df %>%
     group_by(label) %>%
-    summarise(r_txt = sprintf("r = %.3f (n = %s)", first(r_val), format(n(), big.mark = ",")),
+    summarise(r_txt = sprintf("r = %.3f | rho = %.3f (n = %s)",
+                              first(r_val), first(rho_val), format(n(), big.mark = ",")),
               .groups = "drop")
 
-  p2 <- ggplot(scatter_df, aes(x = z_voe, y = z_est)) +
+  p2 <- ggplot(scatter_df, aes(x = z_ref, y = z_est)) +
     geom_point(alpha = 0.12, size = 0.5, colour = "#2055a8") +
     geom_abline(slope = 1, intercept = 0, colour = "firebrick", linetype = "dashed", linewidth = 0.5) +
     geom_text(data = r_ann, aes(x = -Inf, y = Inf, label = r_txt),
-              hjust = -0.08, vjust = 1.4, size = 3.2, inherit.aes = FALSE) +
+              hjust = -0.08, vjust = 1.4, size = 3.1, inherit.aes = FALSE) +
     facet_wrap(~ label, ncol = 2) +
     labs(
-      title = "idealstan vs. Published Voeten/Bailey Ideal Points (1946-2019)",
+      title = sprintf("idealstan vs. %s Ideal Points (%s)", ref_short, ref_span),
       subtitle = "All country-sessions standardized within model (mean 0, SD 1)",
-      x = "Published Voeten/Bailey Ideal Point (standardized)",
+      x = sprintf("%s Ideal Point (standardized)", ref_short),
       y = "idealstan Posterior Median (standardized)"
     ) +
     theme_minimal(base_size = 10)
@@ -185,8 +258,9 @@ key_countries <- c("2_USA", "365_RUS", "710_CHN", "200_GBR", "750_IND",
 
 traj_est <- map_dfr(fits, function(f) {
   if (is.null(f$ideal_pts) || !("session_num" %in% names(f$ideal_pts))) return(NULL)
-  r_sign <- if (!is.null(f$voeten_metrics)) sign(f$voeten_metrics$cor_pearson) else 1
-  # Standardize across all country-sessions of the fit so scales match Voeten
+  rm_ref <- compute_ref_metrics(f, ref_scores)
+  r_sign <- if (!is.null(rm_ref)) sign(rm_ref$cor_pearson) else 1
+  # Standardize across all country-sessions of the fit so scales match benchmark
   mu <- mean(f$ideal_pts$ip_median, na.rm = TRUE)
   sdv <- sd(f$ideal_pts$ip_median, na.rm = TRUE)
   f$ideal_pts %>%
@@ -199,40 +273,38 @@ traj_est <- map_dfr(fits, function(f) {
     )
 })
 
-traj_voe <- bundle$voeten_scores %>%
+# Normalize reference series using full benchmark mean/sd rather than 12-country subset
+v_mu <- mean(ref_scores$ref_ip, na.rm = TRUE)
+v_sd <- sd(ref_scores$ref_ip, na.rm = TRUE)
+traj_ref <- ref_scores %>%
   filter(country_id %in% key_countries, !is.na(session_num)) %>%
   left_join(bundle$countries %>% select(country_id, country_name), by = "country_id") %>%
   transmute(
     country_name, country_id,
     year = 1945L + session_num,
-    z_ip = as.numeric(scale(voeten_ip)),
-    series = "Published Voeten/Bailey (1946-2019)"
-  )
-
-# Normalize Voeten using full benchmark mean/sd rather than 12-country subset
-v_mu <- mean(bundle$voeten_scores$voeten_ip, na.rm = TRUE)
-v_sd <- sd(bundle$voeten_scores$voeten_ip, na.rm = TRUE)
-traj_voe <- bundle$voeten_scores %>%
-  filter(country_id %in% key_countries, !is.na(session_num)) %>%
-  left_join(bundle$countries %>% select(country_id, country_name), by = "country_id") %>%
-  transmute(
-    country_name, country_id,
-    year = 1945L + session_num,
-    z_ip = (voeten_ip - v_mu) / v_sd,
-    series = "Published Voeten/Bailey (1946-2019)"
+    z_ip = (ref_ip - v_mu) / v_sd,
+    series = ref_series
   )
 
 if (nrow(traj_est) > 0) {
-  traj_all <- bind_rows(traj_est, traj_voe)
-  p3 <- ggplot(traj_all, aes(x = year, y = z_ip, colour = series, linetype = series == "Published Voeten/Bailey (1946-2019)")) +
-    geom_line(linewidth = 0.65, alpha = 0.85) +
+  traj_all <- bind_rows(traj_est, traj_ref)
+  est_series <- unique(traj_est$series)
+  traj_pal <- setNames(
+    c("#2b6cb0", "#2f855a", "#d97706", "#c53030", "#6b46c1", "#0d9488")[seq_along(est_series)],
+    est_series
+  )
+  traj_pal <- c(setNames("#1b1b1b", ref_series), traj_pal)
+  traj_all$series <- factor(traj_all$series, levels = names(traj_pal))
+
+  p3 <- ggplot(traj_all, aes(x = year, y = z_ip, colour = series, linetype = series == ref_series)) +
+    geom_line(linewidth = 0.65, alpha = 0.88) +
     geom_vline(xintercept = 1990, linetype = "dotted", colour = "grey55") +
-    geom_vline(xintercept = 2019, linetype = "dotted", colour = "grey55") +
     facet_wrap(~ country_name, ncol = 3, scales = "free_y") +
+    scale_colour_manual(values = traj_pal) +
     scale_linetype_manual(values = c("FALSE" = "solid", "TRUE" = "dashed"), guide = "none") +
     labs(
       title = "Dynamic UNGA Ideal Point Trajectories (1946-2023)",
-      subtitle = "Standardized scores; dotted vertical lines mark UNGAInsight start (1990) and Voeten Apr 2020 end (2019)",
+      subtitle = sprintf("Standardized scores; dashed black curve = %s; dotted line marks UNGAInsight start (1990)", ref_series),
       x = "Year", y = "Standardized Ideal Point", colour = NULL
     ) +
     theme_minimal(base_size = 10) +
