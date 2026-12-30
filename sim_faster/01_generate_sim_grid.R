@@ -5,24 +5,24 @@
 # Generates sim_faster/sim_grid.csv for the dynamic IRT comparison simulation.
 #
 # Grid modes (controlled via GRID_MODE env var):
-#   - "compact" (default, 48 tasks x 20 sims = 960 replications):
+#   - "compact" (default, 48 conditions x NBATCHES=3 = 144 tasks x 20 sims = 2,880 reps):
 #       All 4 time processes (AR, GP, random, splines) x
 #       All 4 missingness/rho regimes (no missing; missing with rho = 0, 0.5, 0.8) x
 #       3 balanced size/dynamics profiles:
 #         1. (n_items = 100, time_points = 10, time_sd = 0.25)  [small / short / smooth]
 #         2. (n_items = 300, time_points = 10, time_sd = 0.25)  [large / short / smooth]
 #         3. (n_items = 200, time_points = 20, time_sd = 1.00)  [medium / long / volatile]
-#   - "minimal" (32 tasks x 20 sims = 640 replications):
+#   - "minimal" (32 conditions x NBATCHES tasks x 20 sims):
 #       Same 16 core (time_process x missingness/rho) cells x 2 contrasting profiles:
 #         (100, 10, 0.25) and (300, 20, 1.00).
-#   - "full" (256 tasks x 20 sims = 5,120 replications):
+#   - "full" (256 conditions x NBATCHES tasks x 20 sims):
 #       Full factorial over n_items in {100, 200, 300, 400}, time_points in {10, 20},
 #       time_sd in {0.25, 1.0}, time_process (4), and missingness/rho (4).
 #
 # Env vars (optional):
 #   GRID_MODE ("compact" | "minimal" | "full")
 #   NSIMS     (20)
-#   NBATCHES  (1)
+#   NBATCHES  (3)
 #   OUT_CSV   ("sim_faster/sim_grid.csv")
 # ------------------------------------------------------------------------------
 
@@ -34,7 +34,7 @@ suppressPackageStartupMessages({
 
 grid_mode <- tolower(Sys.getenv("GRID_MODE", "compact"))
 n_sims    <- as.integer(Sys.getenv("NSIMS", "20"))
-n_batches <- as.integer(Sys.getenv("NBATCHES", "1"))
+n_batches <- as.integer(Sys.getenv("NBATCHES", "3"))
 out_csv   <- Sys.getenv("OUT_CSV", "sim_faster/sim_grid.csv")
 
 miss_corr_grid <- bind_rows(

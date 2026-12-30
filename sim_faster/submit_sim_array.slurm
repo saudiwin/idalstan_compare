@@ -3,28 +3,33 @@
 ## submit_sim_array.slurm
 ## Texas A&M HPRC FASTER SLURM job array for sim_compare_irt_dyn.R.
 ##
-## Reads task row ${SLURM_ARRAY_TASK_ID} from sim_faster/sim_grid.csv (48 rows
-## by default in compact mode: 12 no-missingness + 36 non-ignorable missingness
-## across discrim_corr in {0, 0.5, 0.8}, all 4 time processes, and 3 balanced
-## (n_items, time_points, time_sd) profiles; 20 replications per task).
+## Reads task row ${SLURM_ARRAY_TASK_ID} from sim_faster/sim_grid.csv (144 rows
+## by default in compact mode with NBATCHES=3: 3 independent batches x 48 cells
+## [12 no-missingness + 36 non-ignorable missingness across discrim_corr in
+## {0, 0.5, 0.8}, all 4 time processes, and 3 balanced (n_items, time_points,
+## time_sd) profiles]; 20 replications per task = 2,880 total replications,
+## 60 per condition).
 ##
 ## Hardware layout on FASTER (64-core Intel Ice Lake nodes, 256G RAM):
 ##   - 16 cores & 56G RAM per array task (4 parallel sim workers x 4 Stan
 ##     reduce_sum threads per worker), so 4 tasks pack cleanly onto a single
 ##     64-core / 256G node (64 cores, 224G < ~240G usable RAM).
-##   - 4-day walltime (well within FASTER's 7-day CPU walltime limit).
+##   - Max ~7.4 hrs/task (300 items + missingness); 4-day walltime gives wide
+##     headroom while staying within FASTER's 7-day CPU walltime limit.
 ##   - Partition is omitted so FASTER Slurm auto-routes standard CPU jobs
 ##     (verify queues with `sinfo` or `maxconfig`).
 ##
 ## Idempotent: skips any task whose output RDS already exists (set FORCE=1 to
-## overwrite).
+## overwrite, or clear data/sim_v2/sim_models_iter*.rds and data/sim_v2/checkpoints
+## before submitting a fresh run so per-rep checkpoint resume still works).
 ##
 ## Submit from $SCRATCH/idalstan_compare:
 ##   # Smoke test 1 missingness+corr task first:
 ##   sbatch --array=1 sim_faster/submit_sim_array.slurm
 ##
-##   # Submit full 48-task array (up to 48 concurrent tasks = 12 FASTER nodes):
-##   sbatch --array=1-48%48 sim_faster/submit_sim_array.slurm
+##   # Clean overwrite of data/sim_v2 and submit full 144-task array:
+##   rm -rf data/sim_v2/sim_models_iter*.rds data/sim_v2/checkpoints
+##   sbatch --array=1-144%48 sim_faster/submit_sim_array.slurm
 ## -----------------------------------------------------------------------------
 
 #SBATCH --job-name=irt_sim
@@ -33,7 +38,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=56G
-#SBATCH --array=1-48%48
+#SBATCH --array=1-144%48
 #SBATCH --output=logs/irt_sim_%A_%a.out
 #SBATCH --error=logs/irt_sim_%A_%a.err
 ## FASTER auto-routes standard CPU jobs; uncomment if needed:
@@ -87,6 +92,7 @@ fi
 
 export ITER NSIMS NPERSON NITEM TIMEPOINTS TIMESD TRUECOEF TIMEPROC
 export MISSING DISCRIM_CORR INCLUDE_MISS_ITEMS FIT_DISCRIM_CORR SEED
+export FORCE="${FORCE:-0}"
 export CORES_PER_TASK=4
 export NWORKERS=4
 export RUN_MODELS="${RUN_MODELS:-all}"

@@ -368,14 +368,13 @@ The latent trait recovery results for RMSE (@fig-rmse) and rank order (@fig-kend
 
 ```{r}
 #| label: fig-rmse
-#| fig-cap: "RMSE of Estimated to True Ideal Points by Model, Time Series Process, and Missingness Regime"
+#| fig-cap: "RMSE of Estimated to True Ideal Points by Model and Time Series Process (Non-Ignorable Missingness, $\\rho = 0.8$)"
 #| fig-height: 5.2
 #| cache: false
 
 readRDS("data/sim_v2_summary/rmse_by_corr.rds") +
   guides(
-    colour = guide_legend(nrow = 2, byrow = TRUE),
-    linetype = guide_legend(nrow = 2, byrow = TRUE)
+    colour = guide_legend(nrow = 2, byrow = TRUE)
   ) +
   theme(
     legend.text  = element_text(size = 7.5),
@@ -498,14 +497,13 @@ tab_rmse
 
 ```{r}
 #| label: fig-kendall
-#| fig-cap: "Kendall Tau Rank Coefficient of Estimated Ideal Points by Model, Time Series Process, and Missingness Regime"
+#| fig-cap: "Kendall Tau Rank Coefficient of Estimated Ideal Points by Model and Time Series Process (Non-Ignorable Missingness, $\\rho = 0.8$)"
 #| fig-height: 5.2
 #| cache: false
 
 readRDS("data/sim_v2_summary/kendall_tau_by_corr.rds") +
   guides(
-    colour = guide_legend(nrow = 2, byrow = TRUE),
-    linetype = guide_legend(nrow = 2, byrow = TRUE)
+    colour = guide_legend(nrow = 2, byrow = TRUE)
   ) +
   theme(
     legend.text  = element_text(size = 7.5),
@@ -521,14 +519,13 @@ readRDS("data/sim_v2_summary/kendall_tau_by_corr.rds") +
 
 ```{r}
 #| label: fig-serrs
-#| fig-cap: "S Error Rates for Downstream Regression of Estimated Ideal Points by Model"
+#| fig-cap: "S Error Rates for Downstream Regression of Estimated Ideal Points by Model (Non-Ignorable Missingness, $\\rho = 0.8$)"
 #| fig-height: 5.2
 #| cache: false
 
 readRDS("data/sim_v2_summary/s_errors.rds") +
   guides(
-    colour = guide_legend(nrow = 2, byrow = TRUE),
-    linetype = guide_legend(nrow = 2, byrow = TRUE)
+    colour = guide_legend(nrow = 2, byrow = TRUE)
   ) +
   theme(
     legend.text  = element_text(size = 7.5),
@@ -544,14 +541,13 @@ readRDS("data/sim_v2_summary/s_errors.rds") +
 
 ```{r}
 #| label: fig-merrs
-#| fig-cap: "M Error Rates for Downstream Regression of Estimated Ideal Points by Model"
+#| fig-cap: "M Error Rates for Downstream Regression of Estimated Ideal Points by Model (Non-Ignorable Missingness, $\\rho = 0.8$)"
 #| fig-height: 4.2
 #| cache: false
 
 readRDS("data/sim_v2_summary/m_errors.rds") +
   guides(
-    colour = guide_legend(nrow = 2, byrow = TRUE),
-    linetype = guide_legend(nrow = 2, byrow = TRUE)
+    colour = guide_legend(nrow = 2, byrow = TRUE)
   ) +
   theme(
     legend.text  = element_text(size = 7.5),
@@ -596,19 +592,20 @@ readRDS("data/sim_v2_summary/time_elapsed.rds") +
 
 ```{r}
 #| label: fig-ess
-#| fig-cap: "MCMC Sampling Efficiency (Bulk ESS per Wall-Clock Second) by Model and Time Series Process"
-#| fig-height: 4.5
+#| fig-cap: "Estimated Wall-Clock Minutes to 1,000 Bulk ESS by Model, Missingness Adjustment, and Item Count (Random Walk Specification)"
+#| fig-height: 5.6
 #| cache: false
 
-if (file.exists("data/sim_v2_summary/ess_per_sec.rds")) {
-  readRDS("data/sim_v2_summary/ess_per_sec.rds") +
+if (file.exists("data/sim_v2_summary/time_to_1000_ess.rds")) {
+  readRDS("data/sim_v2_summary/time_to_1000_ess.rds") &
     theme(
-      axis.text.x  = element_text(size = 7.2, angle = 35, hjust = 1),
+      plot.title   = element_text(size = 8.5, face = "bold", hjust = 0),
+      axis.text.x  = element_text(size = 7.0, angle = 30, hjust = 1),
       axis.text.y  = element_text(size = 7.5),
-      axis.title   = element_text(size = 8.5),
-      strip.text   = element_text(size = 8.5),
+      axis.title   = element_text(size = 8.0),
+      strip.text   = element_text(size = 8.0),
       plot.caption = element_text(size = 7),
-      plot.margin  = margin(t = 5, r = 8, b = 5, l = 34)
+      plot.margin  = margin(t = 5, r = 8, b = 4, l = 28)
     )
 }
 ```

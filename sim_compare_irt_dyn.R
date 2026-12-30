@@ -1706,74 +1706,56 @@ simulate_task <- function(task_id) {
   # ----------------------------------------------------------------------------
   if (has_idealstan) {
     # Identification strategy:
-    #   - AR(1), Random Walk, and Splines: person pinning (const_type = "persons",
-    #     1 high + 1 low person, matching MCMCpack/emIRT). AR(1) and RW pin
-    #     L_tp1_var[1, s] (period t=1 ideal points); Splines pins L_full[s]
-    #     (exact time-mean ideal point; requires saudiwin/idealstan#52).
-    #   - GP: Fisher-information-weighted item pinning (const_type = "items",
-    #     2 high + 2 low = 4 items across early/late halves), weighting
-    #     candidates by |discrim| * n_yes * n_no / (n_yes + n_no) so unanimous
-    #     or heavily missing items are never selected as polarity anchors.
-    if (time_process == "GP") {
-      n_pin_blocks <- 2L
-      item_time_ids <- score_df %>%
-        group_by(item_id, item_idx, time_id) %>%
-        summarise(
-          n_yes = sum(vote_01 == 1, na.rm = TRUE),
-          n_no  = sum(vote_01 == 0, na.rm = TRUE),
-          .groups = "drop"
-        ) %>%
-        mutate(
-          discrim     = true_reg_discrim[item_idx],
-          time_id     = as.numeric(time_id),
-          time_period = as.integer(cut(time_id, breaks = n_pin_blocks, labels = FALSE)),
-          vote_var    = (n_yes * n_no) / pmax(n_yes + n_no, 1),
-          pos_info    = pmax(discrim, 0) * vote_var,
-          neg_info    = pmax(-discrim, 0) * vote_var,
-          shape       = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "alpha"),
-          scale       = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "beta")
-        )
-
-      high_ids <- item_time_ids %>%
-        group_by(time_period) %>%
-        arrange(desc(pos_info), desc(discrim)) %>%
-        slice_head(n = 1L) %>%
-        ungroup() %>%
-        arrange(time_period)
-
-      low_ids <- item_time_ids %>%
-        dplyr::filter(!(item_id %in% high_ids$item_id)) %>%
-        group_by(time_period) %>%
-        arrange(desc(neg_info), discrim) %>%
-        slice_head(n = 1L) %>%
-        ungroup() %>%
-        arrange(time_period)
-
-      pin_spec <- list(
-        const_type        = "items",
-        restrict_ind_high = as.character(high_ids$item_id),
-        restrict_ind_low  = as.character(low_ids$item_id),
-        restrict_N_high   = high_ids$shape,
-        restrict_sd_high  = high_ids$scale,
-        restrict_sd_low   = low_ids$shape,
-        restrict_N_low    = low_ids$scale
+    #   - All time processes (AR(1), Random Walk, GP, Splines): Fisher-information-
+    #     weighted early/late item pinning (const_type = "items", 2 high + 2 low =
+    #     4 items across early/late halves), weighting candidates by
+    #     |discrim| * n_yes * n_no / (n_yes + n_no) so unanimous or heavily
+    #     missing items are never selected as polarity anchors. Anchoring items
+    #     in both halves locks polarity across time and prevents mid-series
+    #     polarity inversions (especially in flexible spline and GP trajectories).
+    n_pin_blocks <- 2L
+    item_time_ids <- score_df %>%
+      group_by(item_id, item_idx, time_id) %>%
+      summarise(
+        n_yes = sum(vote_01 == 1, na.rm = TRUE),
+        n_no  = sum(vote_01 == 0, na.rm = TRUE),
+        .groups = "drop"
+      ) %>%
+      mutate(
+        discrim     = true_reg_discrim[item_idx],
+        time_id     = as.numeric(time_id),
+        time_period = as.integer(cut(time_id, breaks = n_pin_blocks, labels = FALSE)),
+        vote_var    = (n_yes * n_no) / pmax(n_yes + n_no, 1),
+        pos_info    = pmax(discrim, 0) * vote_var,
+        neg_info    = pmax(-discrim, 0) * vote_var,
+        shape       = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "alpha"),
+        scale       = get_gbeta_shapes(discrim, a = -1, b = +1, phi = 750, return = "beta")
       )
-    } else {
-      anchor_vec <- if (time_process == "splines") {
-        person_means
-      } else {
-        sim_data@simul_data$true_person[, 1L]
-      }
-      p_hi <- order(anchor_vec, decreasing = TRUE)[seq_len(num_ids)]
-      p_lo <- order(anchor_vec, decreasing = FALSE)[seq_len(num_ids)]
-      pin_spec <- list(
-        const_type        = "persons",
-        restrict_ind_high = as.character(p_hi),
-        restrict_ind_low  = as.character(p_lo),
-        fix_high          = as.numeric(anchor_vec[p_hi]),
-        fix_low           = as.numeric(anchor_vec[p_lo])
-      )
-    }
+
+    high_ids <- item_time_ids %>%
+      group_by(time_period) %>%
+      arrange(desc(pos_info), desc(discrim)) %>%
+      slice_head(n = 1L) %>%
+      ungroup() %>%
+      arrange(time_period)
+
+    low_ids <- item_time_ids %>%
+      dplyr::filter(!(item_id %in% high_ids$item_id)) %>%
+      group_by(time_period) %>%
+      arrange(desc(neg_info), discrim) %>%
+      slice_head(n = 1L) %>%
+      ungroup() %>%
+      arrange(time_period)
+
+    pin_spec <- list(
+      const_type        = "items",
+      restrict_ind_high = as.character(high_ids$item_id),
+      restrict_ind_low  = as.character(low_ids$item_id),
+      restrict_N_high   = high_ids$shape,
+      restrict_sd_high  = high_ids$scale,
+      restrict_sd_low   = low_ids$shape,
+      restrict_N_low    = low_ids$scale
+    )
 
     model_type_is <- if (missingness) 2L else 1L
     time_process_ideal <- switch(

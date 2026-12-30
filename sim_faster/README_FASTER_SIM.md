@@ -61,31 +61,35 @@ REINSTALL_IDEALSTAN=1 SLURM_CPUS_PER_TASK=4 Rscript sim_faster/00_setup_faster_s
 
 ## Step 3: Verify Grid & Submit Array
 
-`sim_faster/sim_grid.csv` contains **48 tasks** in default `compact` mode (12 no-missingness + 36 missingness across `discrim_corr` in `{0, 0.5, 0.8}`, all 4 time processes `AR`/`GP`/`random`/`splines`, and 3 balanced `(n_items, time_points, time_sd)` profiles: `(100, 10, 0.25)`, `(300, 10, 0.25)`, and `(200, 20, 1.0)`), with 20 replications per task (960 replications total). Each task requests **16 cores / 56 GB RAM** (`NWORKERS=4` x `CORES_PER_TASK=4`), so 4 tasks pack cleanly onto a single 64-core / 256 GB FASTER node (12 nodes for all 48 tasks).
+`sim_faster/sim_grid.csv` contains **144 tasks** in default `compact` mode with `NBATCHES=3` (3 independent batches × 48 cells: 12 no-missingness + 36 missingness across `discrim_corr` in `{0, 0.5, 0.8}`, all 4 time processes `AR`/`GP`/`random`/`splines`, and 3 balanced `(n_items, time_points, time_sd)` profiles: `(100, 10, 0.25)`, `(300, 10, 0.25)`, and `(200, 20, 1.0)`), with 20 replications per task (**2,880 replications total**, 60 per condition; unique RNG seed `base_seed + iter * 10000 + sim` for every replication). Each task requests **16 cores / 56 GB RAM** (`NWORKERS=4` × `CORES_PER_TASK=4`), so 4 tasks pack cleanly onto a single 64-core / 256 GB FASTER node (~0.3–7.4 hrs/task).
 
-To regenerate with a different grid size (`minimal` = 32 tasks, `compact` = 48 tasks, `full` = 256 tasks) or multiple batches:
+To regenerate with a different grid size (`minimal` = 32 cells, `compact` = 48 cells, `full` = 256 cells) or batch count:
 ```bash
-GRID_MODE=minimal NSIMS=20 Rscript sim_faster/01_generate_sim_grid.R  # 32 tasks
-GRID_MODE=full    NSIMS=20 Rscript sim_faster/01_generate_sim_grid.R  # 256 tasks
+GRID_MODE=compact NBATCHES=3 NSIMS=20 Rscript sim_faster/01_generate_sim_grid.R  # 144 tasks (2,880 reps; default)
+GRID_MODE=compact NBATCHES=1 NSIMS=20 Rscript sim_faster/01_generate_sim_grid.R  # 48 tasks (960 reps)
+GRID_MODE=full    NBATCHES=1 NSIMS=20 Rscript sim_faster/01_generate_sim_grid.R  # 256 tasks (5,120 reps)
 ```
 
-Test a single missingness task first, then submit the full array:
+Before overwriting `data/sim_v2` in place (especially after switching all time processes to early/late item pinning), clear existing RDS files and checkpoints so old person-pinned tasks aren't skipped or mixed with the new run while keeping per-rep checkpointing active:
 ```bash
-# 1. Single-task smoke test on FASTER (iter=1: AR, J=100, T=10, missingness=1, discrim_corr=0.0):
-sbatch --array=1 sim_faster/submit_sim_array.slurm
+# 1. Clean old data/sim_v2 outputs & checkpoints before fresh 144-task run:
+rm -rf data/sim_v2/sim_models_iter*.rds data/sim_v2/checkpoints
 
-# 2. Submit full 48-task array (up to 12 nodes):
-sbatch --array=1-48%48 sim_faster/submit_sim_array.slurm
+# 2. Optional single-task smoke test on FASTER (iter=10: Splines, J=100, T=10, missing=1, rho=0):
+sbatch --array=10 sim_faster/submit_sim_array.slurm
 
-# 2b. Force-rerun all 48 tasks (overwriting existing data/sim_v2/sim_models_iter*.rds):
-sbatch --export=ALL,FORCE=1 --array=1-48%48 sim_faster/submit_sim_array.slurm
+# 3. Submit full 144-task array (up to 48 concurrent tasks = 12 nodes; increase %48 if desired):
+sbatch --array=1-144%48 sim_faster/submit_sim_array.slurm
+
+# Alternative: force-overwrite without deleting files first (disables checkpoint resume):
+# sbatch --export=ALL,FORCE=1 --array=1-144%48 sim_faster/submit_sim_array.slurm
 
 # Monitor & inspect efficiency:
 squeue -u $USER
 seff <job_id>
 ```
 
-`submit_sim_array.slurm` skips any `data/sim_v2/sim_models_iter<ITER>.rds` that already exists, so you can safely re-submit failed/timed-out task IDs after inspecting `data/sim_v2_summary/miss_sims.rds`.
+`submit_sim_array.slurm` skips any `data/sim_v2/sim_models_iter<ITER>.rds` that already exists (unless `FORCE=1`), so after the clean start you can safely re-submit any failed/timed-out task IDs after inspecting `data/sim_v2_summary/miss_sims.rds`.
 
 ## Step 4: Analyze Results
 
