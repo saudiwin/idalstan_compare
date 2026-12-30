@@ -367,15 +367,17 @@ empty_oracle_summary <- function() {
   list(
     oracle_elpd_obs   = NA_real_,
     kl_div_obs        = NA_real_,
+    pcc_obs           = NA_real_,
     oracle_elpd_joint = NA_real_,
-    kl_div_joint      = NA_real_
+    kl_div_joint      = NA_real_,
+    pcc_joint         = NA_real_
   )
 }
 
 compute_oracle_obs <- function(p_true, prob_fn, chunk_size = loo_chunk_size) {
   N_c <- length(p_true)
   if (!has_loo || N_c < 2L || any(!is.finite(p_true))) {
-    return(c(elpd = NA_real_, kl = NA_real_))
+    return(c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_))
   }
   tryCatch({
     p_hat <- numeric(N_c)
@@ -389,14 +391,15 @@ compute_oracle_obs <- function(p_true, prob_fn, chunk_size = loo_chunk_size) {
     p_t <- pmin(pmax(p_true, eps), 1 - eps)
     elpd_o <- sum(p_t * log(p_h) + (1 - p_t) * log(1 - p_h))
     ceil_o <- sum(p_t * log(p_t) + (1 - p_t) * log(1 - p_t))
-    c(elpd = elpd_o, kl = (ceil_o - elpd_o) / N_c)
-  }, error = function(e) c(elpd = NA_real_, kl = NA_real_))
+    pcc_o  <- mean(ifelse(p_hat >= 0.5, p_true, 1 - p_true))
+    c(elpd = elpd_o, kl = (ceil_o - elpd_o) / N_c, pcc = pcc_o)
+  }, error = function(e) c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_))
 }
 
 compute_oracle_joint <- function(q_true, p_true, prob_q_fn, prob_p_fn, chunk_size = loo_chunk_size) {
   N_c <- length(q_true)
   if (!has_loo || N_c < 2L || any(!is.finite(q_true)) || any(!is.finite(p_true))) {
-    return(c(elpd = NA_real_, kl = NA_real_))
+    return(c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_))
   }
   tryCatch({
     q_hat <- numeric(N_c)
@@ -420,8 +423,18 @@ compute_oracle_joint <- function(q_true, p_true, prob_q_fn, prob_p_fn, chunk_siz
       q_t * log(q_t) + (1 - q_t) * log(1 - q_t) +
         (1 - q_t) * (p_t * log(p_t) + (1 - p_t) * log(1 - p_t))
     )
-    c(elpd = elpd_j, kl = (ceil_j - elpd_j) / N_c)
-  }, error = function(e) c(elpd = NA_real_, kl = NA_real_))
+    hat_0  <- q_hat
+    hat_1  <- (1 - q_hat) * (1 - p_hat)
+    hat_2  <- (1 - q_hat) * p_hat
+    true_0 <- q_true
+    true_1 <- (1 - q_true) * (1 - p_true)
+    true_2 <- (1 - q_true) * p_true
+    pcc_j  <- mean(ifelse(
+      hat_0 >= hat_1 & hat_0 >= hat_2, true_0,
+      ifelse(hat_2 >= hat_1, true_2, true_1)
+    ))
+    c(elpd = elpd_j, kl = (ceil_j - elpd_j) / N_c, pcc = pcc_j)
+  }, error = function(e) c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_))
 }
 
 empty_ess_summary <- function() {
@@ -536,8 +549,10 @@ make_placeholder_df <- function(person_time_grid, model_name, time_elapsed_sec,
       mean_elpd_abs       = NA_real_,
       oracle_elpd_obs     = NA_real_,
       kl_div_obs          = NA_real_,
+      pcc_obs             = NA_real_,
       oracle_elpd_joint   = NA_real_,
       kl_div_joint        = NA_real_,
+      pcc_joint           = NA_real_,
       loo_bias_obs        = NA_real_,
       loo_bias_joint      = NA_real_
     )
@@ -639,8 +654,10 @@ attach_model_meta <- function(df, true_ideal, uses_miss_items, fits_discrim_corr
       mean_elpd_abs        = loo_abs$mean_elpd,
       oracle_elpd_obs      = oracle_res$oracle_elpd_obs,
       kl_div_obs           = oracle_res$kl_div_obs,
+      pcc_obs              = oracle_res$pcc_obs,
       oracle_elpd_joint    = oracle_res$oracle_elpd_joint,
       kl_div_joint         = oracle_res$kl_div_joint,
+      pcc_joint            = oracle_res$pcc_joint,
       loo_bias_obs         = loo_obs$elpd_loo - oracle_res$oracle_elpd_obs,
       loo_bias_joint       = loo_joint$elpd_loo - oracle_res$oracle_elpd_joint
     )
@@ -779,6 +796,7 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
       )
       oracle_res$oracle_elpd_obs <- unname(o_obs["elpd"])
       oracle_res$kl_div_obs      <- unname(o_obs["kl"])
+      oracle_res$pcc_obs         <- unname(o_obs["pcc"])
     }
 
     if (uses_miss_items && !is.null(loo_joint_df) && nrow(loo_joint_df) > 1L) {
@@ -834,6 +852,7 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
         )
         oracle_res$oracle_elpd_joint <- unname(o_jnt["elpd"])
         oracle_res$kl_div_joint      <- unname(o_jnt["kl"])
+        oracle_res$pcc_joint         <- unname(o_jnt["pcc"])
       }
     }
   }
@@ -1054,6 +1073,7 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
           )
           oracle_res$oracle_elpd_obs <- unname(o_obs["elpd"])
           oracle_res$kl_div_obs      <- unname(o_obs["kl"])
+          oracle_res$pcc_obs         <- unname(o_obs["pcc"])
         }
 
         if (missingness && !is.null(sa_mat) && !is.null(ai_mat) &&
@@ -1108,6 +1128,7 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
             )
             oracle_res$oracle_elpd_joint <- unname(o_jnt["elpd"])
             oracle_res$kl_div_joint      <- unname(o_jnt["kl"])
+            oracle_res$pcc_joint         <- unname(o_jnt["pcc"])
           }
         }
       }
@@ -1385,6 +1406,7 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
       )
       oracle_res$oracle_elpd_obs <- unname(o_obs["elpd"])
       oracle_res$kl_div_obs      <- unname(o_obs["kl"])
+      oracle_res$pcc_obs         <- unname(o_obs["pcc"])
     }
 
     if (uses_miss_items && length(miss_col_idx) > 0L &&
@@ -1438,6 +1460,7 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
         )
         oracle_res$oracle_elpd_joint <- unname(o_jnt["elpd"])
         oracle_res$kl_div_joint      <- unname(o_jnt["kl"])
+        oracle_res$pcc_joint         <- unname(o_jnt["pcc"])
       }
     }
   }
