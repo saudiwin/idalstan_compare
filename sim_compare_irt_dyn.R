@@ -681,6 +681,13 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
   t0 <- Sys.time()
   beta_start <- if (has_na) 0 else NA
 
+  # Enable legislator-specific random-walk variances tau_j^2 ~ IG(c0/2, d0/2)
+  # (MCMCdynamicIRT1d defaults c0 = -1, d0 = -1 fix tau^2 at tau2.start).
+  # Setting c0 = 2.5, d0 = time_sd_eff^2 matches E[tau^2] = 2 * time_sd_eff^2
+  # and median(tau) ~= 0.73 * time_sd_eff of idealstan's Exp(1 / time_sd_eff)
+  # prior on sigma_i while remaining weakly informative (2.5 pseudo-obs).
+  tau2_var <- time_sd_eff^2
+
   fit <- tryCatch(
     MCMCdynamicIRT1d(
       datamatrix        = mat,
@@ -690,12 +697,14 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
       thin              = mcmc_thin,
       theta.constraints = const_list,
       theta.start       = theta_start,
-      tau2.start        = time_sd_eff,
+      tau2.start        = tau2_var,
       beta.start        = beta_start,
       store.item        = TRUE,
       seed              = task_seed,
       A0                = 1,
-      B0                = 1
+      B0                = 1,
+      c0                = 2.5,
+      d0                = tau2_var
     ),
     error = function(e) {
       message(sprintf("  %s FAILED: %s", model_name, conditionMessage(e)))
