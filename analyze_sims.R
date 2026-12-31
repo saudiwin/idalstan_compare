@@ -56,6 +56,168 @@ mean_ci_normal <- function(x, lower = -Inf, upper = Inf) {
   c(mean = m, low = max(lower, m - ci), high = min(upper, m + ci))
 }
 
+# Downstream hypothesis-testing ROC-AUC helpers (Rao-Blackwellized over M
+# independent Gaussian downstream noise draws per IRT replication, with exact
+# cluster-robust Hajek-projection / DeLong 95% CIs over IRT replications)
+roc_n_draws <- suppressWarnings(as.integer(Sys.getenv("ROC_NDRAWS", "50")))
+if (is.na(roc_n_draws) || roc_n_draws < 1L) roc_n_draws <- 50L
+roc_true_coef <- suppressWarnings(as.numeric(Sys.getenv("ROC_TRUE_COEF", "0.1")))
+if (!is.finite(roc_true_coef) || roc_true_coef == 0) roc_true_coef <- 0.1
+
+vec_int_neglogp <- function(mu, eps_mat, x, z) {
+  ok <- is.finite(mu) & is.finite(x) & is.finite(z)
+  n <- sum(ok)
+  if (n < 10L || sd(x[ok]) == 0) return(rep(NA_real_, ncol(eps_mat)))
+  xs <- as.numeric(scale(x[ok]))
+  X <- cbind(1, xs, z[ok], xs * z[ok])
+  qrX <- qr(X)
+  if (qrX$rank < 4L) return(rep(NA_real_, ncol(eps_mat)))
+  df <- n - 4L
+  R <- qr.R(qrX)
+  Rinv <- tryCatch(backsolve(R, diag(4L)), error = function(e) NULL)
+  if (is.null(Rinv)) return(rep(NA_real_, ncol(eps_mat)))
+  v44 <- sum(Rinv[4, ]^2)
+  Y <- eps_mat[ok, , drop = FALSE] + mu[ok]
+  Qty <- qr.qty(qrX, Y)
+  beta <- backsolve(R, Qty[1:4, , drop = FALSE])
+  rss <- colSums(Qty[-(1:4), , drop = FALSE]^2)
+  se4 <- sqrt((rss / df) * v44)
+  tval <- beta[4, ] / se4
+  # Exact -log(two-sided p-value), strictly monotone in 1 - p without underflow
+  -(log(2) + pt(-abs(tval), df = df, log.p = TRUE))
+}
+
+cluster_auc_ci <- function(pos_mat, neg_mat) {
+  ok <- apply(pos_mat, 1, function(r) all(is.finite(r))) &
+        apply(neg_mat, 1, function(r) all(is.finite(r)))
+  pos_mat <- pos_mat[ok, , drop = FALSE]
+  neg_mat <- neg_mat[ok, , drop = FALSE]
+  S <- nrow(pos_mat)
+  M <- ncol(pos_mat)
+  if (S == 0L) {
+    return(c(n_reps = 0, auc = NA_real_, se = NA_real_, lo = NA_real_, hi = NA_real_,
+             tpr_05 = NA_real_, fpr_05 = NA_real_))
+  }
+  pos_vec <- as.vector(t(pos_mat))
+  neg_vec <- as.vector(t(neg_mat))
+  N <- length(pos_vec)
+  r_all <- rank(c(pos_vec, neg_vec))
+  r_pos_within <- rank(pos_vec)
+  r_neg_within <- rank(neg_vec)
+  v10 <- (r_all[seq_len(N)] - r_pos_within) / N
+  v01 <- 1 - (r_all[N + seq_len(N)] - r_neg_within) / N
+  auc <- mean(v10)
+  thr_05 <- -log(0.05)
+  tpr_05 <- mean(pos_vec > thr_05)
+  fpr_05 <- mean(neg_vec > thr_05)
+  if (S < 2L) {
+    return(c(n_reps = S, auc = auc, se = NA_real_, lo = auc, hi = auc,
+             tpr_05 = tpr_05, fpr_05 = fpr_05))
+  }
+  v10_rep <- rowMeans(matrix(v10, nrow = S, ncol = M, byrow = TRUE))
+  v01_rep <- rowMeans(matrix(v01, nrow = S, ncol = M, byrow = TRUE))
+  se <- sqrt(var(v10_rep + v01_rep) / S)
+  tcrit <- qt(0.975, df = S - 1L)
+  c(
+    n_reps = S,
+    auc    = auc,
+    se     = se,
+    lo     = max(0, auc - tcrit * se),
+    hi     = min(1, auc + tcrit * se),
+    tpr_05 = tpr_05,
+    fpr_05 = fpr_05
+  )
+}
+
+compute_roc_curve_pts <- function(pos_mat, neg_mat, n_grid = 201L) {
+  ok <- apply(pos_mat, 1, function(r) all(is.finite(r))) &
+        apply(neg_mat, 1, function(r) all(is.finite(r)))
+  pos_mat <- pos_mat[ok, , drop = FALSE]
+  neg_mat <- neg_mat[ok, , drop = FALSE]
+  if (nrow(pos_mat) == 0L) return(tibble(fpr = numeric(0), tpr = numeric(0)))
+  pos_vec <- sort(as.vector(pos_mat))
+  neg_vec <- sort(as.vector(neg_mat))
+  n_pos <- length(pos_vec)
+  n_neg <- length(neg_vec)
+  # Thresholds spanning the full combined distribution from Inf down to -Inf
+  q_thr <- sort(unique(quantile(c(pos_vec, neg_vec),
+                                probs = seq(0, 1, length.out = n_grid),
+                                names = FALSE)), decreasing = TRUE)
+  # Exact empirical survival P(score > thr) via findInterval
+  fpr <- (n_neg - findInterval(q_thr, neg_vec)) / n_neg
+  tpr <- (n_pos - findInterval(q_thr, pos_vec)) / n_pos
+  tibble(fpr = c(0, fpr, 1), tpr = c(0, tpr, 1))
+}
+
+roc_records_env <- new.env(parent = emptyenv())
+roc_records_env$list <- list()
+
+extract_rep_roc_scores <- function(x, iter_num, n_draws = roc_n_draws) {
+  req_cols <- c("person_id", "time_id", "model", "ideal_point",
+                "true_ideal_point", "covar", "true_coef", "time_process")
+  if (!all(req_cols %in% names(x))) return(NULL)
+  x <- x[!(x$model %in% c("DW-NOMINATE", "DW-NOMINATE_miss")), , drop = FALSE]
+  if (nrow(x) == 0L) return(NULL)
+
+  it <- if ("iter" %in% names(x)) as.integer(x$iter[1]) else as.integer(iter_num)
+  sm <- if ("sim" %in% names(x)) as.integer(x$sim[1]) else 1L
+  tc <- roc_true_coef
+  if (!is.finite(tc) || tc == 0) return(NULL)
+
+  tp <- as.character(x$time_process[1])
+  miss <- if ("missingness" %in% names(x)) {
+    as.logical(x$missingness[1])
+  } else if (!is.null(sim_grid) && it %in% sim_grid$iter) {
+    as.logical(sim_grid$missingness[match(it, sim_grid$iter)])
+  } else {
+    NA
+  }
+  rho <- if ("true_discrim_corr" %in% names(x)) {
+    as.numeric(x$true_discrim_corr[1])
+  } else {
+    0
+  }
+  rho <- ifelse(isTRUE(miss), rho, 0)
+
+  # Unique person-time grid for this replication
+  pt_key <- paste(x$person_id, x$time_id, sep = "\r")
+  first_idx <- !duplicated(pt_key)
+  pt_keys <- pt_key[first_idx]
+  true_ip <- as.numeric(x$true_ideal_point[first_idx])
+  covar_v <- as.numeric(x$covar[first_idx])
+  n_pt <- length(true_ip)
+  if (n_pt < 10L) return(NULL)
+
+  set.seed(20261230L + it * 1000L + sm)
+  eps_alt  <- matrix(rnorm(n_pt * n_draws), nrow = n_pt, ncol = n_draws)
+  eps_null <- matrix(rnorm(n_pt * n_draws), nrow = n_pt, ncol = n_draws)
+  mu_null  <- -2 - 1 * true_ip + 3 * covar_v
+  mu_alt   <- mu_null + tc * true_ip * covar_v
+
+  mods <- unique(as.character(x$model))
+  recs <- vector("list", length(mods) + 1L)
+  recs[[1L]] <- list(
+    iter = it, sim = sm, time_process = tp, missingness = miss,
+    true_discrim_corr = rho, true_coef = tc, model = "ORACLE_TRUE",
+    s_alt  = vec_int_neglogp(mu_alt,  eps_alt,  true_ip, covar_v),
+    s_null = vec_int_neglogp(mu_null, eps_null, true_ip, covar_v)
+  )
+
+  for (k in seq_along(mods)) {
+    m <- mods[k]
+    idx <- which(x$model == m)
+    ord <- match(pt_keys, pt_key[idx])
+    ip_m <- as.numeric(x$ideal_point[idx][ord])
+    recs[[k + 1L]] <- list(
+      iter = it, sim = sm, time_process = tp, missingness = miss,
+      true_discrim_corr = rho, true_coef = tc, model = m,
+      s_alt  = vec_int_neglogp(mu_alt,  eps_alt,  ip_m, covar_v),
+      s_null = vec_int_neglogp(mu_null, eps_null, ip_m, covar_v)
+    )
+  }
+  recs
+}
+
 # ------------------------------------------------------------------------------
 # 1. Load simulation grid (if available) and all completed RDS files
 # ------------------------------------------------------------------------------
@@ -81,6 +243,10 @@ read_sim_file <- function(filename) {
   if (is.data.frame(obj)) obj <- list(obj)
   df <- lapply(obj, function(x) {
     if (is.null(x) || inherits(x, "try-error") || !is.data.frame(x)) return(NULL)
+    recs <- extract_rep_roc_scores(x, iter_num, n_draws = roc_n_draws)
+    if (!is.null(recs)) {
+      roc_records_env$list[[length(roc_records_env$list) + 1L]] <- recs
+    }
     x
   }) %>% bind_rows()
   if (nrow(df) == 0) return(NULL)
@@ -115,11 +281,12 @@ read_sim_file <- function(filename) {
     "elpd_diff_corr_vs_indep_obs", "se_diff_corr_vs_indep_obs",
     "elpd_diff_corr_vs_indep_joint", "se_diff_corr_vs_indep_joint",
     "elpd_diff_miss_vs_mar_obs", "se_diff_miss_vs_mar_obs",
-    "oracle_elpd_obs", "kl_div_obs", "pcc_obs",
-    "oracle_elpd_joint", "kl_div_joint", "pcc_joint",
+    "oracle_elpd_obs", "kl_div_obs", "pcc_obs", "auc_obs",
+    "oracle_elpd_joint", "kl_div_joint", "pcc_joint", "auc_abs",
     "loo_bias_obs", "loo_bias_joint",
     "ess_bulk_median", "ess_bulk_q10", "ess_bulk_min",
-    "ess_tail_median", "ess_per_sec", "ess_min_per_sec"
+    "ess_tail_median", "ess_per_sec", "ess_min_per_sec",
+    "est_coef_null", "est_coef_pval_null"
   )
   for (lc in loo_num_cols) {
     if (!(lc %in% names(df))) df[[lc]] <- NA_real_
@@ -308,9 +475,11 @@ rep_summary <- sim_draws %>%
     oracle_elpd_obs               = first(oracle_elpd_obs),
     kl_div_obs                    = first(kl_div_obs),
     pcc_obs                       = first(pcc_obs),
+    auc_obs                       = first(auc_obs),
     oracle_elpd_joint             = first(oracle_elpd_joint),
     kl_div_joint                  = first(kl_div_joint),
     pcc_joint                     = first(pcc_joint),
+    auc_abs                       = first(auc_abs),
     loo_bias_obs                  = first(loo_bias_obs),
     loo_bias_joint                = first(loo_bias_joint),
     .groups = "drop"
@@ -377,12 +546,18 @@ cond_summary <- rep_summary %>%
     pcc_obs_mean         = mean_ci_normal(pcc_obs, 0, 1)["mean"],
     pcc_obs_lo           = mean_ci_normal(pcc_obs, 0, 1)["low"],
     pcc_obs_hi           = mean_ci_normal(pcc_obs, 0, 1)["high"],
+    auc_obs_mean         = mean_ci_normal(auc_obs, 0, 1)["mean"],
+    auc_obs_lo           = mean_ci_normal(auc_obs, 0, 1)["low"],
+    auc_obs_hi           = mean_ci_normal(auc_obs, 0, 1)["high"],
     kl_div_joint_mean    = mean_ci_normal(kl_div_joint, 0, Inf)["mean"],
     kl_div_joint_lo      = mean_ci_normal(kl_div_joint, 0, Inf)["low"],
     kl_div_joint_hi      = mean_ci_normal(kl_div_joint, 0, Inf)["high"],
     pcc_joint_mean       = mean_ci_normal(pcc_joint, 0, 1)["mean"],
     pcc_joint_lo         = mean_ci_normal(pcc_joint, 0, 1)["low"],
     pcc_joint_hi         = mean_ci_normal(pcc_joint, 0, 1)["high"],
+    auc_abs_mean         = mean_ci_normal(auc_abs, 0, 1)["mean"],
+    auc_abs_lo           = mean_ci_normal(auc_abs, 0, 1)["low"],
+    auc_abs_hi           = mean_ci_normal(auc_abs, 0, 1)["high"],
     loo_bias_obs_mean    = mean(loo_bias_obs, na.rm = TRUE),
     loo_bias_joint_mean  = mean(loo_bias_joint, na.rm = TRUE),
     time_min_mean        = mean(time_elapsed_min, na.rm = TRUE),
@@ -428,10 +603,12 @@ loo_cond_summary <- rep_summary %>%
     oracle_elpd_obs_mean = mean(oracle_elpd_obs, na.rm = TRUE),
     kl_div_obs_mean      = mean(kl_div_obs, na.rm = TRUE),
     pcc_obs_mean         = mean(pcc_obs, na.rm = TRUE),
+    auc_obs_mean         = mean(auc_obs, na.rm = TRUE),
     loo_bias_obs_mean    = mean(loo_bias_obs, na.rm = TRUE),
     oracle_elpd_jnt_mean = mean(oracle_elpd_joint, na.rm = TRUE),
     kl_div_joint_mean    = mean(kl_div_joint, na.rm = TRUE),
     pcc_joint_mean       = mean(pcc_joint, na.rm = TRUE),
+    auc_abs_mean         = mean(auc_abs, na.rm = TRUE),
     loo_bias_joint_mean  = mean(loo_bias_joint, na.rm = TRUE),
     .groups = "drop"
   ) %>%
@@ -483,13 +660,107 @@ write_csv(cond_summary, file.path(out_data_dir, "summary_by_condition.csv"))
 write_csv(loo_cond_summary, file.path(out_data_dir, "summary_loo_by_condition.csv"))
 write_csv(loo_corr_selection, file.path(out_data_dir, "summary_loo_corr_selection.csv"))
 write_csv(loo_miss_ind_summary, file.path(out_data_dir, "summary_loo_miss_ind.csv"))
+
+# ------------------------------------------------------------------------------
+# 2b. Aggregate downstream hypothesis-testing ROC-AUC & ROC curves
+# ------------------------------------------------------------------------------
+roc_all_recs <- unlist(roc_records_env$list, recursive = FALSE)
+downstream_roc_cond   <- tibble()
+downstream_roc_regime <- tibble()
+downstream_roc_curves <- tibble()
+
+if (length(roc_all_recs) > 0L) {
+  roc_meta <- tibble(
+    rec_idx           = seq_along(roc_all_recs),
+    iter              = vapply(roc_all_recs, function(r) r$iter, integer(1)),
+    sim               = vapply(roc_all_recs, function(r) r$sim, integer(1)),
+    time_process      = vapply(roc_all_recs, function(r) r$time_process, character(1)),
+    missingness       = vapply(roc_all_recs, function(r) isTRUE(r$missingness), logical(1)),
+    true_discrim_corr = vapply(roc_all_recs, function(r) r$true_discrim_corr, numeric(1)),
+    true_coef         = vapply(roc_all_recs, function(r) r$true_coef, numeric(1)),
+    model             = vapply(roc_all_recs, function(r) r$model, character(1))
+  ) %>%
+    mutate(
+      miss_corr_label = factor(
+        ifelse(!missingness, "No missingness", paste0("Missing (rho = ", true_discrim_corr, ")")),
+        levels = levels(sim_draws$miss_corr_label)
+      ),
+      time_process_label = factor(
+        time_process,
+        levels = c("AR", "GP", "random", "splines"),
+        labels = c("AR(1)", "Gaussian Process", "Random Walk", "Spline")
+      ),
+      is_oracle = model == "ORACLE_TRUE",
+      model_label = factor(
+        ifelse(is_oracle, "Oracle (True Ideal Points)", model_labels[model]),
+        levels = c("Oracle (True Ideal Points)", unname(model_labels[model_levels]))
+      ),
+      model_group = case_when(
+        is_oracle ~ "Oracle (True Ideal Points)",
+        str_detect(model, "_corr$") ~ "idealstan (discrim_corr = TRUE)",
+        str_detect(model, "^(idealstan|pathfinder|laplace)") ~ "idealstan (discrim_corr = FALSE)",
+        str_detect(model, "_miss$") ~ "Naive (+ missingness indicator)",
+        TRUE ~ "Naive (observed only)"
+      )
+    )
+
+  summarize_roc_subset <- function(idx_vec) {
+    pos_mat <- do.call(rbind, lapply(roc_all_recs[idx_vec], `[[`, "s_alt"))
+    neg_mat <- do.call(rbind, lapply(roc_all_recs[idx_vec], `[[`, "s_null"))
+    st <- cluster_auc_ci(pos_mat, neg_mat)
+    tibble(
+      n_reps  = as.integer(st["n_reps"]),
+      roc_auc = unname(st["auc"]),
+      roc_se  = unname(st["se"]),
+      roc_lo  = unname(st["lo"]),
+      roc_hi  = unname(st["hi"]),
+      tpr_05  = unname(st["tpr_05"]),
+      fpr_05  = unname(st["fpr_05"])
+    )
+  }
+
+  downstream_roc_cond <- roc_meta %>%
+    group_by(model, model_label, model_group, is_oracle, miss_corr_label,
+             missingness, true_discrim_corr, time_process_label) %>%
+    group_modify(~ summarize_roc_subset(.x$rec_idx)) %>%
+    ungroup()
+
+  downstream_roc_regime <- roc_meta %>%
+    group_by(model, model_label, model_group, is_oracle, miss_corr_label,
+             missingness, true_discrim_corr) %>%
+    group_modify(~ summarize_roc_subset(.x$rec_idx)) %>%
+    ungroup()
+
+  has_rho08_roc <- any(roc_meta$missingness & roc_meta$true_discrim_corr == 0.8, na.rm = TRUE)
+  roc_meta_main <- if (has_rho08_roc) {
+    filter(roc_meta, missingness, true_discrim_corr == 0.8)
+  } else {
+    roc_meta
+  }
+
+  downstream_roc_curves <- roc_meta_main %>%
+    group_by(model, model_label, model_group, is_oracle, time_process_label) %>%
+    group_modify(~ {
+      pos_mat <- do.call(rbind, lapply(roc_all_recs[.x$rec_idx], `[[`, "s_alt"))
+      neg_mat <- do.call(rbind, lapply(roc_all_recs[.x$rec_idx], `[[`, "s_null"))
+      compute_roc_curve_pts(pos_mat, neg_mat, n_grid = 201L)
+    }) %>%
+    ungroup()
+
+  write_csv(downstream_roc_cond, file.path(out_data_dir, "summary_downstream_roc.csv"))
+  write_csv(downstream_roc_regime, file.path(out_data_dir, "summary_downstream_roc_by_regime.csv"))
+}
+
 saveRDS(
   list(
-    rep_summary          = rep_summary,
-    cond_summary         = cond_summary,
-    loo_cond_summary     = loo_cond_summary,
-    loo_corr_selection   = loo_corr_selection,
-    loo_miss_ind_summary = loo_miss_ind_summary
+    rep_summary           = rep_summary,
+    cond_summary          = cond_summary,
+    loo_cond_summary      = loo_cond_summary,
+    loo_corr_selection    = loo_corr_selection,
+    loo_miss_ind_summary  = loo_miss_ind_summary,
+    downstream_roc_cond   = downstream_roc_cond,
+    downstream_roc_regime = downstream_roc_regime,
+    downstream_roc_curves = downstream_roc_curves
   ),
   file.path(out_data_dir, "sim_summaries.rds")
 )
@@ -549,9 +820,20 @@ rep_summary_main <- if (has_rho08) {
   rep_summary
 }
 
+model_group_levels <- c(
+  "idealstan (discrim_corr = FALSE)",
+  "idealstan (discrim_corr = TRUE)",
+  "Naive (+ missingness indicator)",
+  "Naive (observed only)"
+)
+model_group_palette <- setNames(
+  scales::viridis_pal(end = 0.85)(length(model_group_levels)),
+  model_group_levels
+)
+
 model_class_scale <- function() {
   list(
-    scale_colour_viridis_d(name = "Model Class", end = 0.85),
+    scale_colour_manual(name = "Model Class", values = model_group_palette),
     guides(colour = guide_legend(nrow = 2, byrow = TRUE))
   )
 }
@@ -894,21 +1176,211 @@ if (nrow(m_err_pooled) > 0) {
   save_plot(p_merr, "m_errors", width = 9.5, height = 5.5)
 }
 
-# Plot 11: Statistical power (Missing, rho = 0.8)
-p_power <- cond_summary_main %>%
-  filter(!is.na(power_mean)) %>%
-  ggplot(aes(y = power_mean, x = reorder(model_label, power_mean),
-             colour = model_group)) +
-  geom_pointrange(aes(ymin = power_lo, ymax = power_hi)) +
-  facet_wrap(~time_process_label) +
-  model_class_scale() +
-  labs(
-    y = "Statistical Power (Pr[p < 0.05])",
-    x = NULL,
-    caption = str_wrap("Share of replications rejecting H0 at p < 0.05 in the downstream interaction regression (correlated non-ignorable missingness, true rho = 0.8).", 88)
-  ) +
-  main_plot_theme()
-save_plot(p_power, "power")
+# Plot 11a–11c: Downstream Hypothesis-Testing ROC-AUC & ROC Curves
+# (Replaces raw downstream power, accounting for Type I error inflation under
+#  non-ignorable missingness by contrasting true_coef != 0 vs. true_coef = 0)
+if (nrow(downstream_roc_cond) > 0L) {
+  roc_cond_main <- if (has_rho08) {
+    filter(downstream_roc_cond, missingness, true_discrim_corr == 0.8)
+  } else {
+    downstream_roc_cond
+  }
+
+  roc_est_main <- filter(roc_cond_main, !is_oracle, is.finite(roc_auc))
+  roc_oracle_main <- filter(roc_cond_main, is_oracle, is.finite(roc_auc))
+
+  if (nrow(roc_est_main) > 0L) {
+    show_chance_main <- min(roc_est_main$roc_lo, na.rm = TRUE) < 0.65
+    p_droc_auc <- roc_est_main %>%
+      mutate(model_label = droplevels(model_label)) %>%
+      ggplot(aes(y = roc_auc, x = reorder(model_label, roc_auc),
+                 colour = model_group)) +
+      { if (show_chance_main) geom_hline(yintercept = 0.5, linetype = "dotted", colour = "grey45") } +
+      geom_hline(
+        data = roc_oracle_main,
+        aes(yintercept = roc_auc),
+        linetype = "dashed", colour = "grey25", inherit.aes = FALSE
+      ) +
+      geom_pointrange(aes(ymin = roc_lo, ymax = roc_hi)) +
+      facet_wrap(~time_process_label, scales = "free_y") +
+      model_class_scale() +
+      labs(
+        y = "ROC-AUC: Pr(True Effect p < Null p)\n(Area Under Power vs. False Positive Rate Curve)",
+        x = NULL,
+        caption = str_wrap(sprintf("Downstream interaction hypothesis-testing ROC-AUC (with cluster-robust 95%% CIs across replications, %d noise draws/rep): probability that a true effect (+%g) yields a smaller p-value than a null effect (0), equivalent to the area under the Power vs. False Positive Rate curve under correlated missingness (true rho = 0.8). Dashed line: oracle ceiling using true ideal points%s.", roc_n_draws, roc_true_coef, if (show_chance_main) "; dotted line: chance (0.50)" else ""), 92)
+      ) +
+      main_plot_theme()
+    save_plot(p_droc_auc, "downstream_roc_auc")
+  }
+
+  # Plot 11b: Full ROC curves (TPR vs. FPR) by time process (rho = 0.8)
+  if (nrow(downstream_roc_curves) > 0L) {
+    # Show clean, distinct estimator curves (Oracle + core HMC / approx / naive variants)
+    roc_curve_models <- c(
+      "ORACLE_TRUE", "idealstan_corr", "idealstan",
+      "pathfinder", "laplace",
+      "emIRT_miss", "emIRT", "MCMCpack_miss", "MCMCpack"
+    )
+    curve_df <- downstream_roc_curves %>%
+      filter(model %in% roc_curve_models) %>%
+      mutate(
+        curve_label = factor(
+          as.character(model_label),
+          levels = c(
+            "Oracle (True Ideal Points)",
+            "idealstan (HMC, corr)", "idealstan (HMC)",
+            "Pathfinder", "Laplace",
+            "emIRT (+ miss ind.)", "emIRT",
+            "MCMCpack (+ miss ind.)", "MCMCpack"
+          )
+        )
+      )
+    op_pts <- roc_cond_main %>%
+      filter(model %in% roc_curve_models, is.finite(fpr_05), is.finite(tpr_05)) %>%
+      mutate(curve_label = factor(as.character(model_label), levels = levels(curve_df$curve_label)))
+
+    curve_pal <- c(
+      "Oracle (True Ideal Points)" = "black",
+      "idealstan (HMC, corr)"      = "#2166AC",
+      "idealstan (HMC)"            = "#4393C3",
+      "Pathfinder"                 = "#762A83",
+      "Laplace"                    = "#9970AB",
+      "emIRT (+ miss ind.)"        = "#1B7837",
+      "emIRT"                      = "#7FBF7B",
+      "MCMCpack (+ miss ind.)"     = "#D95F02",
+      "MCMCpack"                   = "#E6AB02"
+    )
+    curve_ltypes <- c(
+      "Oracle (True Ideal Points)" = "dashed",
+      "idealstan (HMC, corr)"      = "solid",
+      "idealstan (HMC)"            = "solid",
+      "Pathfinder"                 = "dotdash",
+      "Laplace"                    = "dotted",
+      "emIRT (+ miss ind.)"        = "solid",
+      "emIRT"                      = "longdash",
+      "MCMCpack (+ miss ind.)"     = "solid",
+      "MCMCpack"                   = "longdash"
+    )
+
+    p_droc_curves <- curve_df %>%
+      ggplot(aes(x = fpr, y = tpr, colour = curve_label, linetype = curve_label)) +
+      geom_abline(slope = 1, intercept = 0, linetype = "dotted", colour = "grey55") +
+      geom_line(linewidth = 0.75, alpha = 0.9) +
+      geom_point(data = op_pts, aes(x = fpr_05, y = tpr_05), size = 2.0, show.legend = FALSE) +
+      facet_wrap(~time_process_label, nrow = 2) +
+      scale_colour_manual(name = "Estimator", values = curve_pal, drop = TRUE) +
+      scale_linetype_manual(name = "Estimator", values = curve_ltypes, drop = TRUE) +
+      guides(colour = guide_legend(nrow = 3, byrow = TRUE),
+             linetype = guide_legend(nrow = 3, byrow = TRUE)) +
+      coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+      labs(
+        x = "False Positive Rate / Type I Error (True Effect = 0)",
+        y = sprintf("True Positive Rate / Power (True Effect = +%g)", roc_true_coef),
+        caption = str_wrap(sprintf("Downstream interaction hypothesis-testing ROC curves (True Effect = +%g vs. 0) under correlated non-ignorable missingness (true rho = 0.8). Points mark each estimator's standard p < 0.05 operating point (FPR, TPR); dashed black curve is the oracle using true ideal points; dotted diagonal is chance.", roc_true_coef), 92)
+      ) +
+      ggthemes::theme_clean() +
+      theme(
+        legend.position  = "top",
+        plot.caption     = element_text(size = 8),
+        plot.background  = element_rect(fill = "white", colour = NA),
+        legend.key.width = unit(1.5, "lines"),
+        panel.spacing    = unit(0.9, "lines")
+      )
+    save_plot(p_droc_curves, "downstream_roc_curves", width = 8.4, height = 8.8)
+  }
+
+  # Plot 11c: Downstream ROC-AUC across all 4 missingness regimes
+  roc_reg_est    <- filter(downstream_roc_regime, !is_oracle, is.finite(roc_auc))
+  roc_reg_oracle <- filter(downstream_roc_regime, is_oracle, is.finite(roc_auc))
+  if (nrow(roc_reg_est) > 0L) {
+    show_chance_reg <- min(roc_reg_est$roc_lo, na.rm = TRUE) < 0.65
+    p_droc_reg <- roc_reg_est %>%
+      mutate(model_label = droplevels(model_label)) %>%
+      ggplot(aes(x = roc_auc, y = fct_rev(model_label), colour = model_group)) +
+      { if (show_chance_reg) geom_vline(xintercept = 0.5, linetype = "dotted", colour = "grey45") } +
+      geom_vline(
+        data = roc_reg_oracle,
+        aes(xintercept = roc_auc),
+        linetype = "dashed", colour = "grey25", inherit.aes = FALSE
+      ) +
+      geom_pointrange(aes(xmin = roc_lo, xmax = roc_hi)) +
+      facet_wrap(~miss_corr_label, nrow = 1) +
+      scale_x_continuous(breaks = scales::pretty_breaks(n = 4)) +
+      model_class_scale() +
+      labs(
+        x = "ROC-AUC: Pr(True Effect p < Null p) — Area Under Power vs. False Positive Rate Curve",
+        y = NULL,
+        caption = str_wrap(sprintf("Downstream interaction hypothesis-testing ROC-AUC (with cluster-robust 95%% CIs, pooled across time processes): probability that a true effect (+%g) yields a smaller p-value than a null effect (0) across complete data and non-ignorable missingness regimes. Dashed line: oracle ceiling%s.", roc_true_coef, if (show_chance_reg) "; dotted line: chance (0.50)" else ""), 95)
+      ) +
+      ggthemes::theme_clean() +
+      theme(
+        legend.position = "top",
+        plot.caption    = element_text(size = 8),
+        panel.spacing   = unit(1.1, "lines")
+      )
+    save_plot(p_droc_reg, "downstream_roc_auc_by_regime", width = 12, height = 5.6)
+  }
+}
+
+# Plot 11d & 11e: IRT Vote & Absence Prediction Out-of-Sample ROC-AUC (when recorded)
+if (any(is.finite(cond_summary_main$auc_obs_mean))) {
+  p_auc_obs <- cond_summary_main %>%
+    filter(is.finite(auc_obs_mean)) %>%
+    ggplot(aes(y = auc_obs_mean, x = reorder(model_label, auc_obs_mean),
+               colour = model_group)) +
+    geom_pointrange(aes(ymin = auc_obs_lo, ymax = auc_obs_hi)) +
+    facet_wrap(~time_process_label, scales = "free_y") +
+    model_class_scale() +
+    labs(
+      y = "Out-of-Sample ROC-AUC (Observed Votes)",
+      x = NULL,
+      caption = str_wrap("Mean exact out-of-sample ROC-AUC (with 95% CIs) for binary vote prediction evaluated against true DGP probabilities under correlated non-ignorable missingness (true rho = 0.8).", 88)
+    ) +
+    main_plot_theme()
+  save_plot(p_auc_obs, "auc_obs")
+}
+
+if (any(is.finite(cond_summary_main$auc_abs_mean))) {
+  p_auc_abs <- cond_summary_main %>%
+    filter(is.finite(auc_abs_mean)) %>%
+    ggplot(aes(y = auc_abs_mean, x = reorder(model_label, auc_abs_mean),
+               colour = model_group)) +
+    geom_pointrange(aes(ymin = auc_abs_lo, ymax = auc_abs_hi)) +
+    facet_wrap(~time_process_label, scales = "free_y") +
+    model_class_scale() +
+    labs(
+      y = "Out-of-Sample ROC-AUC (Absence Prediction)",
+      x = NULL,
+      caption = str_wrap("Mean exact out-of-sample ROC-AUC (with 95% CIs) for predicting strategic absence evaluated against true DGP absence probabilities (missingness-aware models, true rho = 0.8).", 88)
+    ) +
+    main_plot_theme()
+  save_plot(p_auc_abs, "auc_abs")
+}
+
+if (any(is.finite(rep_summary$auc_obs))) {
+  auc_regime_df <- rep_summary %>%
+    filter(is.finite(auc_obs)) %>%
+    group_by(model_label, model_group, miss_corr_label) %>%
+    summarise(
+      auc_mean = mean_ci_normal(auc_obs, 0, 1)["mean"],
+      auc_lo   = mean_ci_normal(auc_obs, 0, 1)["low"],
+      auc_hi   = mean_ci_normal(auc_obs, 0, 1)["high"],
+      .groups = "drop"
+    )
+  p_auc_reg <- auc_regime_df %>%
+    ggplot(aes(x = auc_mean, y = fct_rev(model_label), colour = model_group)) +
+    geom_pointrange(aes(xmin = auc_lo, xmax = auc_hi)) +
+    facet_wrap(~miss_corr_label, nrow = 1) +
+    model_class_scale() +
+    labs(
+      x = "Out-of-Sample ROC-AUC (Observed Votes, Higher is Better)",
+      y = NULL,
+      caption = str_wrap("Mean exact out-of-sample ROC-AUC (with 95% CIs, pooled across time processes) for observed vote prediction across complete data (no missingness) and non-ignorable missingness regimes (rho = 0, 0.5, 0.8).", 95)
+    ) +
+    ggthemes::theme_clean() +
+    theme(legend.position = "top", plot.caption = element_text(size = 8))
+  save_plot(p_auc_reg, "auc_obs_by_regime", width = 12, height = 5.6)
+}
 
 # Plot 12: Estimation runtime
 p_time <- rep_summary %>%
@@ -975,77 +1447,88 @@ if (any(is.finite(rep_summary$ess_bulk_median))) {
 
   write_csv(ess_plot_df, file.path(out_data_dir, "summary_ess_rw_by_items.csv"))
 
-  make_ess_subpanel <- function(df_sub, levels_vec, y_col, lbl_fmt, y_lab,
-                                panel_title, y_lim) {
-    df_sub <- df_sub %>%
-      filter(is.finite(.data[[y_col]])) %>%
-      mutate(
-        model_label = factor(as.character(model_label),
-                             levels = levels_vec[levels_vec %in% as.character(model_label)]),
-        bar_label   = sprintf(lbl_fmt, .data[[y_col]])
-      )
-    ggplot(df_sub, aes(y = .data[[y_col]], x = model_label)) +
-      geom_col(fill = "grey35", width = 0.68) +
-      geom_text(aes(label = bar_label), vjust = -0.35, size = 2.8) +
-      facet_wrap(~item_label, nrow = 1, scales = "fixed") +
-      scale_y_continuous(limits = y_lim, expand = expansion(mult = c(0, 0.04))) +
-      labs(title = panel_title, y = y_lab, x = NULL) +
-      base_theme() +
-      theme(
-        plot.title       = element_text(size = 10, face = "bold", hjust = 0),
-        plot.background  = element_blank(),
-        panel.border     = element_blank(),
-        plot.margin      = margin(t = 6, r = 10, b = 4, l = 28)
-      )
+  if (nrow(ess_plot_df) > 0L) {
+    make_ess_subpanel <- function(df_sub, levels_vec, y_col, lbl_fmt, y_lab,
+                                  panel_title, y_lim) {
+      df_sub <- df_sub %>%
+        filter(is.finite(.data[[y_col]])) %>%
+        mutate(
+          model_label = factor(as.character(model_label),
+                               levels = levels_vec[levels_vec %in% as.character(model_label)]),
+          bar_label   = sprintf(lbl_fmt, .data[[y_col]])
+        )
+      ggplot(df_sub, aes(y = .data[[y_col]], x = model_label)) +
+        geom_col(fill = "grey35", width = 0.68) +
+        geom_text(aes(label = bar_label), vjust = -0.35, size = 2.8) +
+        facet_wrap(~item_label, nrow = 1, scales = "fixed") +
+        scale_y_continuous(limits = y_lim, expand = expansion(mult = c(0, 0.04))) +
+        labs(title = panel_title, y = y_lab, x = NULL) +
+        base_theme() +
+        theme(
+          plot.title       = element_text(size = 10, face = "bold", hjust = 0),
+          plot.background  = element_blank(),
+          panel.border     = element_blank(),
+          plot.margin      = margin(t = 6, r = 10, b = 4, l = 28)
+        )
+    }
+
+    ess_mar_df  <- filter(ess_plot_df, !missingness)
+    ess_miss_df <- filter(ess_plot_df, missingness)
+
+    ess_ylim   <- c(0, max(ess_plot_df$ess_mean, na.rm = TRUE) * 1.14)
+    t1000_ylim <- c(0, max(ess_plot_df$t1000_min_mean, na.rm = TRUE) * 1.14)
+
+    ess_panels <- list()
+    t1000_panels <- list()
+    if (nrow(ess_mar_df) > 0L) {
+      ess_panels <- c(ess_panels, list(make_ess_subpanel(
+        ess_mar_df, ess_mar_levels,
+        "ess_mean", "%.0f",
+        "Median Bulk ESS", "A. MAR (Complete Data)", ess_ylim
+      )))
+      t1000_panels <- c(t1000_panels, list(make_ess_subpanel(
+        ess_mar_df, ess_mar_levels,
+        "t1000_min_mean", "%.2f",
+        "Minutes to 1,000 Bulk ESS", "A. MAR (Complete Data)", t1000_ylim
+      )))
+    }
+    if (nrow(ess_miss_df) > 0L) {
+      ess_panels <- c(ess_panels, list(make_ess_subpanel(
+        ess_miss_df, ess_miss_levels,
+        "ess_mean", "%.0f",
+        "Median Bulk ESS",
+        "B. Missing-Data Adjusted (MCMCpack + Miss. Ind. vs. idealstan Hurdle)", ess_ylim
+      )))
+      t1000_panels <- c(t1000_panels, list(make_ess_subpanel(
+        ess_miss_df, ess_miss_levels,
+        "t1000_min_mean", "%.2f",
+        "Minutes to 1,000 Bulk ESS",
+        "B. Missing-Data Adjusted (MCMCpack + Miss. Ind. vs. idealstan Hurdle)", t1000_ylim
+      )))
+    }
+
+    if (length(ess_panels) > 0L) {
+      p_ess <- wrap_plots(ess_panels, ncol = 1) +
+        plot_annotation(
+          caption = str_wrap("Random walk specification only. Mean across replications of the median rank-normalized split bulk ESS (posterior::ess_bulk) across standardized person-time ideal points, by item count. Panel A compares MAR samplers on complete data; Panel B compares missing-data-adjusted samplers under non-ignorable missingness.", 96),
+          theme = theme(
+            plot.caption    = element_text(size = 8, hjust = 1),
+            plot.background = element_rect(fill = "white", colour = NA)
+          )
+        )
+      save_plot(p_ess, "ess_bulk", width = 10, height = if (length(ess_panels) == 2L) 7.4 else 4.2)
+
+      p_time_1000_ess <- wrap_plots(t1000_panels, ncol = 1) +
+        plot_annotation(
+          caption = str_wrap("Random walk specification only (lower is faster). Mean estimated wall-clock minutes required to obtain 1,000 median rank-normalized split bulk ESS across standardized person-time ideal points, by item count. Panel A compares MAR samplers on complete data; Panel B compares missing-data-adjusted samplers under non-ignorable missingness.", 96),
+          theme = theme(
+            plot.caption    = element_text(size = 8, hjust = 1),
+            plot.background = element_rect(fill = "white", colour = NA)
+          )
+        )
+      save_plot(p_time_1000_ess, "time_to_1000_ess", width = 10, height = if (length(t1000_panels) == 2L) 7.4 else 4.2)
+    }
   }
-
-  ess_mar_df  <- filter(ess_plot_df, !missingness)
-  ess_miss_df <- filter(ess_plot_df, missingness)
-
-  ess_ylim   <- c(0, max(ess_plot_df$ess_mean, na.rm = TRUE) * 1.14)
-  t1000_ylim <- c(0, max(ess_plot_df$t1000_min_mean, na.rm = TRUE) * 1.14)
-
-  p_ess_mar <- make_ess_subpanel(
-    ess_mar_df, ess_mar_levels,
-    "ess_mean", "%.0f",
-    "Median Bulk ESS", "A. MAR (Complete Data)", ess_ylim
-  )
-  p_ess_miss <- make_ess_subpanel(
-    ess_miss_df, ess_miss_levels,
-    "ess_mean", "%.0f",
-    "Median Bulk ESS",
-    "B. Missing-Data Adjusted (MCMCpack + Miss. Ind. vs. idealstan Hurdle)", ess_ylim
-  )
-  p_ess <- (p_ess_mar / p_ess_miss) +
-    plot_annotation(
-      caption = str_wrap("Random walk specification only. Mean across replications of the median rank-normalized split bulk ESS (posterior::ess_bulk) across standardized person-time ideal points, by item count. Panel A compares MAR samplers on complete data; Panel B compares missing-data-adjusted samplers under non-ignorable missingness.", 96),
-      theme = theme(
-        plot.caption    = element_text(size = 8, hjust = 1),
-        plot.background = element_rect(fill = "white", colour = NA)
-      )
-    )
-  save_plot(p_ess, "ess_bulk", width = 10, height = 7.4)
-
-  p_t1000_mar <- make_ess_subpanel(
-    ess_mar_df, ess_mar_levels,
-    "t1000_min_mean", "%.2f",
-    "Minutes to 1,000 Bulk ESS", "A. MAR (Complete Data)", t1000_ylim
-  )
-  p_t1000_miss <- make_ess_subpanel(
-    ess_miss_df, ess_miss_levels,
-    "t1000_min_mean", "%.2f",
-    "Minutes to 1,000 Bulk ESS",
-    "B. Missing-Data Adjusted (MCMCpack + Miss. Ind. vs. idealstan Hurdle)", t1000_ylim
-  )
-  p_time_1000_ess <- (p_t1000_mar / p_t1000_miss) +
-    plot_annotation(
-      caption = str_wrap("Random walk specification only (lower is faster). Mean estimated wall-clock minutes required to obtain 1,000 median rank-normalized split bulk ESS across standardized person-time ideal points, by item count. Panel A compares MAR samplers on complete data; Panel B compares missing-data-adjusted samplers under non-ignorable missingness.", 96),
-      theme = theme(
-        plot.caption    = element_text(size = 8, hjust = 1),
-        plot.background = element_rect(fill = "white", colour = NA)
-      )
-    )
-  save_plot(p_time_1000_ess, "time_to_1000_ess", width = 10, height = 7.4)
 }
 
 # Plot 13: Fit failure rate (Missing, rho = 0.8)
@@ -1240,7 +1723,9 @@ rep_summary %>%
     elpd_obs = round(mean(mean_elpd_obs, na.rm = TRUE), 4),
     kl_obs   = round(mean(kl_div_obs, na.rm = TRUE), 4),
     pcc_obs  = round(100 * mean(pcc_obs, na.rm = TRUE), 1),
+    auc_obs  = round(mean(auc_obs, na.rm = TRUE), 4),
     pcc_jnt  = round(100 * mean(pcc_joint, na.rm = TRUE), 1),
+    auc_abs  = round(mean(auc_abs, na.rm = TRUE), 4),
     d_elpd_obs = round(mean(elpd_diff_obs_vs_is, na.rm = TRUE), 1),
     d_elpd_jnt = round(mean(elpd_diff_joint_vs_is, na.rm = TRUE), 1),
     loo_bias = round(mean(loo_bias_obs, na.rm = TRUE), 1),
@@ -1265,6 +1750,23 @@ if (nrow(loo_corr_selection) > 0) {
       pct_sig_jnt  = round(100 * mean((elpd_diff_corr_vs_indep_joint / se_diff_corr_vs_indep_joint) > 1.96, na.rm = TRUE), 1),
       .groups = "drop"
     ) %>%
+    print(n = Inf, width = Inf)
+}
+
+if (nrow(downstream_roc_regime) > 0L) {
+  cat(sprintf("\n=== Downstream Hypothesis-Testing ROC-AUC (true_coef = +%g vs. 0, pooled over time processes) ===\n", roc_true_coef))
+  downstream_roc_regime %>%
+    mutate(
+      roc_auc = round(roc_auc, 3),
+      roc_se  = round(roc_se, 4),
+      roc_lo  = round(roc_lo, 3),
+      roc_hi  = round(roc_hi, 3),
+      tpr_05  = round(100 * tpr_05, 1),
+      fpr_05  = round(100 * fpr_05, 1)
+    ) %>%
+    select(miss_corr_label, model_label, n_reps, roc_auc, roc_lo, roc_hi,
+           tpr_05_pct = tpr_05, fpr_05_pct = fpr_05) %>%
+    arrange(miss_corr_label, desc(roc_auc)) %>%
     print(n = Inf, width = Inf)
 }
 

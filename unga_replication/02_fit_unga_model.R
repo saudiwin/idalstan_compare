@@ -104,6 +104,7 @@ time_var           <- env_num("TIME_VAR", 10)
 gp_rho             <- env_num("GP_RHO", 0.1)
 gp_alpha           <- env_num("GP_ALPHA", 1.5)
 gp_nugget          <- env_num("GP_NUGGET", 0.05)
+gp_kernel          <- env_str("GP_KERNEL", "exp_quad")
 time_center_cutoff <- env_int("TIME_CENTER_CUTOFF", 100)
 nchains            <- env_int("NCHAINS", if (fit_method == "pathfinder") 1L else 4L)
 niters             <- env_int("NITERS", if (fit_method == "pathfinder") 400L else 1000L)
@@ -127,6 +128,12 @@ stopifnot(model_family %in% c("grm_mixed", "grm", "ratingscale"))
 stopifnot(era %in% c("full", "modern"))
 stopifnot(fit_method %in% c("pathfinder", "mcmc", "laplace"))
 stopifnot(const_type %in% c("items", "persons"))
+stopifnot(gp_kernel %in% c("exp_quad", "matern52"))
+
+has_gp_kernel_arg <- "gp_kernel" %in% names(formals(idealstan::id_estimate))
+if (gp_kernel != "exp_quad" && !has_gp_kernel_arg) {
+  stop("gp_kernel='", gp_kernel, "' requires idealstan >= 1.1 with PR #53 merged.")
+}
 
 if (spec == "mar") {
   discrim_corr <- FALSE
@@ -228,8 +235,9 @@ model_type <- if (model_family %in% c("grm_mixed", "grm")) {
 
 if (!nzchar(run_tag)) {
   corr_str <- if (discrim_corr) "corr" else "indep"
+  tp_str   <- if (time_proc == "GP" && gp_kernel != "exp_quad") paste0("GP_", gp_kernel) else time_proc
   run_tag <- sprintf("unga_%s_%s_%s_%s_%s_%s_b%g",
-                     era, model_family, spec, corr_str, time_proc, fit_method, discrim_bound)
+                     era, model_family, spec, corr_str, tp_str, fit_method, discrim_bound)
 }
 
 dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
@@ -246,8 +254,8 @@ cat(sprintf("  idealstan:     %s | CmdStan: %s\n", as.character(pkg_ver), cmdsta
 cat(sprintf("  Era:           %s | Model: %s (type=%d) | Spec: %s\n", era, model_family, model_type, spec))
 cat(sprintf("  discrim_corr:  %s (eta=%g) | discrim_bound: +/-%g | const_type: %s\n",
             discrim_corr, discrim_corr_eta, discrim_bound, const_type))
-cat(sprintf("  Time process:  %s (center_cutoff=%d, time_var=%g, gp_rho=%g, gp_alpha=%g)\n",
-            time_proc, time_center_cutoff, time_var, gp_rho, gp_alpha))
+cat(sprintf("  Time process:  %s (center_cutoff=%d, time_var=%g, gp_rho=%g, gp_alpha=%g, gp_nugget=%g, gp_kernel=%s)\n",
+            time_proc, time_center_cutoff, time_var, gp_rho, gp_alpha, gp_nugget, gp_kernel))
 cat(sprintf("  Method:        %s | chains/paths=%d | niters=%d | warmup=%d | cores=%d\n",
             fit_method, nchains, niters, warmup, ncores))
 cat("==============================================================================\n")
@@ -587,6 +595,10 @@ est_args <- list(
   id_refresh         = if (fit_method == "mcmc") 100 else 50
 )
 
+if (has_gp_kernel_arg) {
+  est_args$gp_kernel <- gp_kernel
+}
+
 if (fit_method == "pathfinder") {
   est_args$history_size      <- pf_history_size
   est_args$num_elbo_draws    <- pf_num_elbo_draws
@@ -789,7 +801,8 @@ result_summary <- list(
     anchor_high = anchor_high, anchor_low = anchor_low,
     fix_high = fix_high, fix_low = fix_low, person_sd = person_sd,
     time_var = time_var, gp_rho = gp_rho, gp_alpha = gp_alpha,
-    gp_nugget = gp_nugget, time_center_cutoff = time_center_cutoff,
+    gp_nugget = gp_nugget, gp_kernel = gp_kernel,
+    time_center_cutoff = time_center_cutoff,
     nchains = nchains, niters = niters, warmup = warmup, ncores = ncores,
     seed = this_seed, idealstan_version = as.character(pkg_ver),
     cmdstan_version = as.character(cmdstanr::cmdstan_version())

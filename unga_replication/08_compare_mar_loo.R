@@ -63,10 +63,11 @@ env_str <- function(name, default) {
 }
 env_int <- function(name, default) as.integer(env_str(name, as.character(default)))
 
-data_rds     <- env_str("DATA_RDS", "data/unga/unga_merged_1946_2023.rds")
-gp_fit_path  <- env_str("GP_FIT",  "unga_replication/results/grace/gp/unga_full_grmmix_mar_indep_gp_mcmc_fit.rds")
-rw_fit_path  <- env_str("RW_FIT",  "unga_replication/results/grace/rw/unga_full_grmmix_mar_indep_rw_mcmc_fit.rds")
-bsv_fit_path <- env_str("BSV_FIT", "unga_replication/results/grace/voeten_bsv/unga_full_bsv2017_mar_mcmc_fit.rds")
+data_rds          <- env_str("DATA_RDS", "data/unga/unga_merged_1946_2023.rds")
+gp_fit_path       <- env_str("GP_FIT",  "unga_replication/results/grace/gp/unga_full_grmmix_mar_indep_gp_mcmc_fit.rds")
+gp_mat52_fit_path <- env_str("GP_MATERN52_FIT", "unga_replication/results/grace/gp/unga_full_grmmix_mar_indep_gpmatern52_mcmc_fit.rds")
+rw_fit_path       <- env_str("RW_FIT",  "unga_replication/results/grace/rw/unga_full_grmmix_mar_indep_rw_mcmc_fit.rds")
+bsv_fit_path      <- env_str("BSV_FIT", "unga_replication/results/grace/voeten_bsv/unga_full_bsv2017_mar_mcmc_fit.rds")
 cache_dir    <- env_str("CACHE_DIR", "unga_replication/results/grace/loo_cache")
 outdir       <- env_str("OUTDIR", "unga_replication/plots/grace")
 cpp_file     <- env_str("CPP_FILE", "unga_replication/loo_ll_chunk.cpp")
@@ -79,9 +80,10 @@ dir.create(outdir,    recursive = TRUE, showWarnings = FALSE)
 
 # Only compile C++ streaming kernels if a requested model needs fresh LOO calculation
 need_cpp <- force_recalc || any(c(
-  file.exists(gp_fit_path)  && !file.exists(file.path(cache_dir, "gp_mar_loo_obs.rds")),
-  file.exists(rw_fit_path)  && !file.exists(file.path(cache_dir, "rw_mar_loo_obs.rds")),
-  file.exists(bsv_fit_path) && !file.exists(file.path(cache_dir, "bsv2017_mar_loo_obs.rds"))
+  file.exists(gp_fit_path)       && !file.exists(file.path(cache_dir, "gp_mar_loo_obs.rds")),
+  file.exists(gp_mat52_fit_path) && !file.exists(file.path(cache_dir, "gp_matern52_mar_loo_obs.rds")),
+  file.exists(rw_fit_path)       && !file.exists(file.path(cache_dir, "rw_mar_loo_obs.rds")),
+  file.exists(bsv_fit_path)      && !file.exists(file.path(cache_dir, "bsv2017_mar_loo_obs.rds"))
 ))
 if (need_cpp) {
   cat("Compiling C++ streaming log-likelihood kernels:", cpp_file, "\n")
@@ -365,6 +367,9 @@ loo_list <- list()
 if (file.exists(gp_fit_path) || file.exists(file.path(cache_dir, "gp_mar_loo_obs.rds"))) {
   loo_list[["gp_mar"]]  <- compute_idealstan_loo(gp_fit_path, "gp_mar",  "idealstan GP (MAR)")
 }
+if (file.exists(gp_mat52_fit_path) || file.exists(file.path(cache_dir, "gp_matern52_mar_loo_obs.rds"))) {
+  loo_list[["gp_matern52_mar"]] <- compute_idealstan_loo(gp_mat52_fit_path, "gp_matern52_mar", "idealstan GP Matern 5/2 (MAR)")
+}
 if (file.exists(rw_fit_path) || file.exists(file.path(cache_dir, "rw_mar_loo_obs.rds"))) {
   loo_list[["rw_mar"]]  <- compute_idealstan_loo(rw_fit_path, "rw_mar",  "idealstan RW (MAR)")
 }
@@ -459,6 +464,7 @@ print(
 model_pal <- c(
   "idealstan RW (MAR)"                   = "#1f7a5c",
   "idealstan GP (MAR)"                   = "#2b6cb0",
+  "idealstan GP Matern 5/2 (MAR)"        = "#d95f02",
   "Re-estimated Voeten BSV (2017) (MAR)" = "#6b46c1",
   "Voeten BSV (2017) Probit RW (MAR)"    = "#6b46c1"
 )
@@ -471,9 +477,9 @@ for (k in names(loo_list)) {
 # Plot A (fig9_mar_loo_comparison.png): Paired ELPD_LOO gain over Re-estimated Voeten BSV (2017)
 # Top panel: Subset paired delta ELPD (+/- 95% CI) across all 6 vote subsets
 # Bottom panel: Session-by-session delta ELPD per vote (1946-2023) with +/- 95% CI ribbon
-if ("bsv_mar" %in% names(loo_list) && any(c("gp_mar", "rw_mar") %in% names(loo_list))) {
+if ("bsv_mar" %in% names(loo_list) && any(c("gp_mar", "rw_mar", "gp_matern52_mar") %in% names(loo_list))) {
   bsv_elpd <- loo_list[["bsv_mar"]]$elpd_loo_i
-  cand_keys <- intersect(c("rw_mar", "gp_mar"), names(loo_list))
+  cand_keys <- intersect(c("rw_mar", "gp_mar", "gp_matern52_mar"), names(loo_list))
 
   subset_labels <- c(
     all_1946_2023    = "All MAR Votes\n(1946-2023, N=783.5k)",
@@ -504,21 +510,27 @@ if ("bsv_mar" %in% names(loo_list) && any(c("gp_mar", "rw_mar") %in% names(loo_l
   })) %>%
     mutate(
       subset_lbl = factor(subset_lbl, levels = rev(unname(subset_labels))),
-      model      = factor(model, levels = c("idealstan RW (MAR)", "idealstan GP (MAR)"))
+      model      = factor(model, levels = c("idealstan RW (MAR)", "idealstan GP (MAR)", "idealstan GP Matern 5/2 (MAR)"))
     )
 
-  # Full-sample LOO-IC & p_loo headline subtitle
+  # Full-sample LOO-IC & p_loo headline subtitle (dynamic across available models)
   full_rows <- loo_summary %>% filter(subset == "all_1946_2023")
   fmt_num <- function(x) format(round(x), big.mark = ",", trim = TRUE)
-  rw_r  <- full_rows %>% filter(model_key == "rw_mar")
-  gp_r  <- full_rows %>% filter(model_key == "gp_mar")
-  bsv_r <- full_rows %>% filter(model_key == "bsv_mar")
-  sub_head <- sprintf(
-    "Full-sample LOO-IC (p_loo): idealstan RW = %s (%s) | idealstan GP = %s (%s) | Voeten BSV = %s (%s)",
-    fmt_num(rw_r$looic),  fmt_num(rw_r$p_loo),
-    fmt_num(gp_r$looic),  fmt_num(gp_r$p_loo),
-    fmt_num(bsv_r$looic), fmt_num(bsv_r$p_loo)
+  short_lbl <- c(
+    rw_mar          = "idealstan RW",
+    gp_mar          = "idealstan GP",
+    gp_matern52_mar = "idealstan GP Matern 5/2",
+    bsv_mar         = "Voeten BSV"
   )
+  head_parts <- vapply(
+    intersect(c("rw_mar", "gp_mar", "gp_matern52_mar", "bsv_mar"), full_rows$model_key),
+    function(mk) {
+      rr <- full_rows %>% filter(model_key == mk)
+      sprintf("%s = %s (%s)", short_lbl[[mk]], fmt_num(rr$looic[1]), fmt_num(rr$p_loo[1]))
+    },
+    character(1)
+  )
+  sub_head <- paste0("Full-sample LOO-IC (p_loo): ", paste(head_parts, collapse = " | "))
 
   max_x <- max(sub_diff_df$elpd_diff + 1.96 * sub_diff_df$se_diff)
   p_top <- ggplot(sub_diff_df, aes(x = elpd_diff, y = subset_lbl, colour = model)) +
@@ -568,11 +580,14 @@ if ("bsv_mar" %in% names(loo_list) && any(c("gp_mar", "rw_mar") %in% names(loo_l
         .groups   = "drop"
       )
   })) %>%
-    mutate(model = factor(model, levels = c("idealstan RW (MAR)", "idealstan GP (MAR)")))
+    mutate(model = factor(model, levels = c("idealstan RW (MAR)", "idealstan GP (MAR)", "idealstan GP Matern 5/2 (MAR)")))
 
-  n_sess_win_rw <- sum(sess_diff_df$mean_diff[sess_diff_df$model == "idealstan RW (MAR)"] > 0)
-  n_sess_win_gp <- sum(sess_diff_df$mean_diff[sess_diff_df$model == "idealstan GP (MAR)"] > 0)
-  n_sess_tot    <- n_distinct(sess_diff_df$session)
+  n_sess_tot <- n_distinct(sess_diff_df$session)
+  win_parts <- vapply(cand_keys, function(ck) {
+    mlbl <- loo_list[[ck]]$model
+    n_win <- sum(sess_diff_df$mean_diff[sess_diff_df$model == mlbl] > 0)
+    sprintf("%s beats BSV in %d/%d sessions", gsub(" \\(MAR\\)$", "", mlbl), n_win, n_sess_tot)
+  }, character(1))
 
   p_bot <- ggplot(sess_diff_df, aes(x = year, y = mean_diff, colour = model, fill = model)) +
     geom_hline(yintercept = 0, linetype = "dashed", colour = "grey45", linewidth = 0.5) +
@@ -584,8 +599,7 @@ if ("bsv_mar" %in% names(loo_list) && any(c("gp_mar", "rw_mar") %in% names(loo_l
     scale_fill_manual(values = model_pal, guide = "none") +
     labs(
       title = "B. Session-by-Session Predictive Advantage per Vote (1946-2023)",
-      subtitle = sprintf("Mean delta ELPD_LOO per vote (+/- 95%% CI); RW beats BSV in %d/%d sessions, GP beats BSV in %d/%d sessions",
-                         n_sess_win_rw, n_sess_tot, n_sess_win_gp, n_sess_tot),
+      subtitle = paste0("Mean delta ELPD_LOO per vote (+/- 95% CI); ", paste(win_parts, collapse = ", ")),
       x = "UNGA Session Year",
       y = expression("Mean " * Delta * "ELPD"[LOO] ~ "per Vote"),
       colour = NULL

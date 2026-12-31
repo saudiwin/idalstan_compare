@@ -560,6 +560,30 @@ readRDS("data/sim_v2_summary/m_errors.rds") +
   )
 ```
 
+```{r}
+#| label: fig-roc
+#| fig-cap: "Downstream Hypothesis-Testing ROC Curves by Model and Time Series Process (True Effect = +0.1 vs. 0, Non-Ignorable Missingness, $\\rho = 0.8$)"
+#| fig-height: 6.8
+#| fig-width: 6.5
+#| cache: false
+
+readRDS("data/sim_v2_summary/downstream_roc_curves.rds") +
+  guides(
+    colour   = guide_legend(nrow = 3, byrow = TRUE),
+    linetype = guide_legend(nrow = 3, byrow = TRUE)
+  ) +
+  theme(
+    legend.text      = element_text(size = 6.8),
+    legend.title     = element_text(size = 7.5),
+    legend.key.width = unit(1.6, "lines"),
+    axis.text        = element_text(size = 7.5),
+    axis.title       = element_text(size = 8.5),
+    strip.text       = element_text(size = 8.5),
+    plot.caption     = element_text(size = 6.8),
+    plot.margin      = margin(t = 5, r = 8, b = 5, l = 8)
+  )
+```
+
 It is very interesting to compare the performance of the approximation methods and alternative specifications. `emIRT` and `mcmcPACK` show significant declines in performance when missing data is included in both RMSE (@fig-rmse) and Kendall tau coefficients (@fig-kendall), though the difference is more noticeable in the Kendall tau coefficients. The approximation methods Laplace and Pathfinder were more robust than the non-`idealstan` methods without missing data, although the approximations performed better in simpler time series processes like splines and random walks. On the other hand, a noticeable gap exists for the approximations relative to full HMC in the Gaussian process results.
 
 `mcmcPACK`, which is the other Bayesian method under consideration, performed best in the random walk specification, which would be expected as that is the same time series process it employs. `mcmcPACK` performed as well as `emIRT` on the Gaussian process and AR(1) specifications, but performed much more poorly on the spline method. In fact, `emIRT` performed quite well on the spline process, with its RMSE score better than the Pathfinder and Laplace approximation methods even though it employs a random walk time series specification. This exceptional performance might be a side effect of the variational method in `emIRT` that simplifies the random walk process into a lower-dimensional space [@imaiFastEstimationIdeal2016].
@@ -1435,6 +1459,169 @@ all_group_big %>%
 
 ```
 -->
+
+### United Nations General Assembly Ideal Points (1946–2023)
+
+```{r}
+#| label: tbl-unga-loo
+#| tbl-cap: "Out-of-Sample Predictive Fit (PSIS-LOO, Relative KL Divergence, and Vote Classification Accuracy) on Observed UNGA Roll-Call Votes"
+#| cache: false
+
+unga_loo <- readRDS("data/unga_summary/mar_psis_loo_pcc_summary.rds")
+
+subset_order <- c(
+  "all_1946_2023",
+  "cat3_only",
+  "cat2_only",
+  "cold_war_pre90",
+  "modern_1990_23"
+)
+subset_titles <- c(
+  all_1946_2023  = "All Observed Votes (1946\u20132023; N = 783,545)",
+  cat3_only      = "3-Category Resolutions: Yes/Abstain/No (N = 588,745)",
+  cat2_only      = "2-Category Resolutions: Binary (N = 194,800)",
+  cold_war_pre90 = "Cold War Era (1946\u20131989; N = 350,676)",
+  modern_1990_23 = "Modern Era (1990\u20132023; N = 432,869)"
+)
+unga_model_order <- c("rw_mar", "gp_mar", "bsv_mar")
+unga_model_labels <- c(
+  rw_mar  = "idealstan RW (MAR)",
+  gp_mar  = "idealstan GP (MAR)",
+  bsv_mar = "Voeten BSV (2017) RW (MAR)"
+)
+
+fmt_comma <- function(x) format(round(x), big.mark = ",", trim = TRUE, scientific = FALSE)
+
+unga_raw <- unga_loo %>%
+  filter(subset %in% subset_order, model_key %in% unga_model_order) %>%
+  mutate(
+    subset    = factor(subset, levels = subset_order),
+    model_key = factor(model_key, levels = unga_model_order),
+    Model     = unname(unga_model_labels[as.character(model_key)]),
+    pcc_lo    = pcc_loo - 1.96 * se_pcc_loo,
+    pcc_hi    = pcc_loo + 1.96 * se_pcc_loo
+  ) %>%
+  arrange(subset, model_key)
+
+unga_disp <- unga_raw %>%
+  transmute(
+    Model = Model,
+    `LOO-IC` = fmt_comma(looic),
+    `$\\Delta\\text{ELPD}_{\\text{LOO}}$ (SE)` = ifelse(
+      abs(elpd_diff) < 1e-9,
+      "0 (Best)",
+      sprintf("%s (%s)", fmt_comma(elpd_diff), fmt_comma(se_diff))
+    ),
+    `$\\Delta\\text{KL}$ / Vote` = ifelse(abs(rel_kl_vote) < 1e-12, "0.0000", sprintf("%.4f", rel_kl_vote)),
+    `\\% Correct (95\\% CI)` = sprintf("%.2f [%.2f, %.2f]", pcc_loo, pcc_lo, pcc_hi),
+    `APRE (\\%)` = sprintf("%.1f", apre_loo)
+  )
+
+sub_runs <- rle(as.character(unga_raw$subset))
+u_starts <- cumsum(c(1L, head(sub_runs$lengths, -1L)))
+u_groups <- setNames(as.list(u_starts), unname(subset_titles[sub_runs$values]))
+
+unga_note <- paste(
+  "Exact Bayesian PSIS-LOO evaluated on identical observed MAR UNGA roll-call votes aligned 1-to-1 across all three MCMC models (Voeten BSV 2017 re-estimated using the exact Bailey, Strezhnev, and Voeten 2017 ordinal probit random-walk MCMC on 1946\u20132023; Pearson r = 0.990 with published scores).",
+  "Lower LOO-IC and lower $\\Delta\\text{KL}$ / Vote indicate better out-of-sample fit.",
+  "Because true vote probabilities are unobserved in empirical data, $\\Delta\\text{KL}$ / Vote $= (\\text{ELPD}_{\\text{LOO}}^{\\text{best}} - \\text{ELPD}_{\\text{LOO}})/N$ (in nats per vote) estimates the excess expected KL divergence relative to the best-fitting model in each panel.",
+  "\\% Correct reports exact PSIS-LOO leave-one-out modal classification accuracy with 95\\% CIs; across all 783,545 votes, idealstan RW and GP classify +4,599 and +4,473 more votes correctly out-of-sample than Voeten BSV (2017) with fewer effective parameters ($p_{\\text{loo}} = 14,180$ and $14,998$ vs. $18,210$).",
+  "APRE is the aggregate proportional reduction in error relative to per-resolution modal voting.",
+  "Bold entries mark the best model on each metric within each panel."
+)
+
+tab_unga <- tt(unga_disp, notes = unga_note) %>%
+  group_tt(i = u_groups)
+
+u_grp_rows  <- u_starts + seq_along(u_starts) - 1L
+u_tot_rows  <- nrow(unga_disp) + length(u_grp_rows)
+u_data_rows <- setdiff(seq_len(u_tot_rows), u_grp_rows)
+
+tab_unga <- tab_unga %>%
+  style_tt(i = 0:u_tot_rows, j = 1, align = "l") %>%
+  style_tt(i = 0:u_tot_rows, j = 2:6, align = "r") %>%
+  style_tt(i = u_data_rows, j = 1, indent = 1) %>%
+  style_tt(i = u_grp_rows, j = 1, align = "l", bold = TRUE, italic = TRUE) %>%
+  style_tt(fontsize = 0.72) %>%
+  theme_latex(inner = "rowsep=1.5pt, stretch=0") %>%
+  style_tt(
+    finalize = function(x) {
+      if (identical(x@output, "latex")) {
+        x@table_string <- sub(
+          "\\begin{talltblr}",
+          "\\singlespacing\n\\SetTblrStyle{note}{font=\\scriptsize}\n\\begin{talltblr}",
+          x@table_string,
+          fixed = TRUE
+        )
+      }
+      x
+    }
+  )
+
+if (length(u_grp_rows) > 1L) {
+  tab_unga <- tab_unga %>%
+    style_tt(i = u_grp_rows[-1L], line = "t", line_color = "gray", line_width = 0.04)
+}
+
+for (g in seq_along(sub_runs$values)) {
+  orig_idx <- seq.int(u_starts[g], u_starts[g] + sub_runs$lengths[g] - 1L)
+  disp_idx <- u_data_rows[orig_idx]
+  best_loo <- which.min(unga_raw$looic[orig_idx])
+  best_pcc <- which.max(unga_raw$pcc_loo[orig_idx])
+  tab_unga <- style_tt(tab_unga, i = disp_idx[best_loo], j = c(2, 3, 4), bold = TRUE)
+  tab_unga <- style_tt(tab_unga, i = disp_idx[best_pcc], j = c(5, 6), bold = TRUE)
+}
+
+tab_unga
+```
+
+```{r}
+#| label: fig-unga-full
+#| fig-cap: "Dynamic UNGA Ideal Point Trajectories for Twelve Countries (1946–2023): idealstan Models Overlaid on Re-estimated Voeten BSV (2017) Scores"
+#| fig-height: 6.4
+#| fig-width: 6.5
+#| cache: false
+
+readRDS("data/unga_summary/unga_country_trajectories_full.rds") +
+  guides(
+    colour   = guide_legend(nrow = 2, byrow = TRUE),
+    linetype = guide_legend(nrow = 2, byrow = TRUE)
+  ) +
+  theme(
+    legend.text      = element_text(size = 7.2),
+    legend.key.width = unit(1.5, "lines"),
+    axis.text        = element_text(size = 6.8),
+    axis.title       = element_text(size = 8.5),
+    strip.text       = element_text(face = "bold", size = 8.0),
+    plot.caption     = element_text(size = 6.6),
+    plot.margin      = margin(t = 5, r = 8, b = 5, l = 8),
+    panel.spacing    = unit(0.55, "lines")
+  )
+```
+
+```{r}
+#| label: fig-unga-modern
+#| fig-cap: "Post-Cold War UNGA Ideal Point Trajectories with 90% Posterior Credible Intervals (1990–2023): idealstan Gaussian Process Models Overlaid on Re-estimated Voeten BSV (2017) Scores"
+#| fig-height: 5.6
+#| fig-width: 6.5
+#| cache: false
+
+readRDS("data/unga_summary/unga_country_trajectories_modern.rds") +
+  guides(
+    colour   = guide_legend(nrow = 2, byrow = TRUE),
+    linetype = guide_legend(nrow = 2, byrow = TRUE)
+  ) +
+  theme(
+    legend.text      = element_text(size = 7.2),
+    legend.key.width = unit(1.5, "lines"),
+    axis.text        = element_text(size = 7.0),
+    axis.title       = element_text(size = 8.5),
+    strip.text       = element_text(face = "bold", size = 8.0),
+    plot.caption     = element_text(size = 6.6),
+    plot.margin      = margin(t = 5, r = 8, b = 5, l = 8),
+    panel.spacing    = unit(0.55, "lines")
+  )
+```
 
 # Discussion
 

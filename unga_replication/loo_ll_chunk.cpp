@@ -188,3 +188,116 @@ NumericMatrix bsv2017_mar_ll_chunk_cpp(
   }
   return out;
 }
+
+// All-3-category probability matrices (p1, p2, p3) and observed log-likelihood
+// matrix [S x M] for 3-category GRM votes (mm == 5) in idealstan.
+// [[Rcpp::export]]
+List idealstan_mar_cat3_chunk_cpp(
+    const NumericMatrix& lt_mat,
+    const NumericMatrix& sigma_mat,
+    const NumericMatrix& b_int_mat,
+    const NumericMatrix& c1_mat,
+    const NumericMatrix& c2_mat,
+    const IntegerVector& cs_col,
+    const IntegerVector& item0,
+    const IntegerVector& y_chunk
+) {
+  const int S = lt_mat.nrow();
+  const int M = cs_col.size();
+  NumericMatrix ll_obs(S, M);
+  NumericMatrix p1(S, M), p2(S, M), p3(S, M);
+
+  const double* lt_ptr = lt_mat.begin();
+  const double* sg_ptr = sigma_mat.begin();
+  const double* bi_ptr = b_int_mat.begin();
+  const double* c1_ptr = c1_mat.begin();
+  const double* c2_ptr = c2_mat.begin();
+
+  double* ll_ptr = ll_obs.begin();
+  double* p1_ptr = p1.begin();
+  double* p2_ptr = p2.begin();
+  double* p3_ptr = p3.begin();
+
+  for (int m = 0; m < M; ++m) {
+    const double* lt_col = lt_ptr + static_cast<size_t>(cs_col[m]) * S;
+    const size_t j_off   = static_cast<size_t>(item0[m]) * S;
+    const double* sg_col = sg_ptr + j_off;
+    const double* bi_col = bi_ptr + j_off;
+    const double* c1_col = c1_ptr + j_off;
+    const double* c2_col = c2_ptr + j_off;
+    const size_t m_off   = static_cast<size_t>(m) * S;
+    const int y          = y_chunk[m];
+
+    for (int s = 0; s < S; ++s) {
+      const double eta = sg_col[s] * lt_col[s] - bi_col[s];
+      const double l1  = log1m_inv_logit(eta - c1_col[s]);
+      const double l2  = log_inv_logit_diff(eta - c1_col[s], eta - c2_col[s]);
+      const double l3  = log_inv_logit(eta - c2_col[s]);
+      p1_ptr[m_off + s] = std::exp(l1);
+      p2_ptr[m_off + s] = std::exp(l2);
+      p3_ptr[m_off + s] = std::exp(l3);
+      ll_ptr[m_off + s] = (y == 1) ? l1 : ((y == 2) ? l2 : l3);
+    }
+  }
+  return List::create(
+    Named("ll_obs") = ll_obs,
+    Named("p1")     = p1,
+    Named("p2")     = p2,
+    Named("p3")     = p3
+  );
+}
+
+// All-3-category probability matrices (p1, p2, p3) and observed log-likelihood
+// matrix [S x M] for 3-category votes under BSV (2017) ordinal probit model.
+// [[Rcpp::export]]
+List bsv2017_mar_cat3_chunk_cpp(
+    const NumericMatrix& theta_mat,
+    const NumericMatrix& beta_mat,
+    const NumericMatrix& g1_mat,
+    const NumericMatrix& g2_mat,
+    const IntegerVector& cs0,
+    const IntegerVector& item0,
+    const IntegerVector& y_voeten
+) {
+  const int S = theta_mat.nrow();
+  const int M = cs0.size();
+  NumericMatrix ll_obs(S, M);
+  NumericMatrix p1(S, M), p2(S, M), p3(S, M);
+
+  const double* th_ptr = theta_mat.begin();
+  const double* bt_ptr = beta_mat.begin();
+  const double* g1_ptr = g1_mat.begin();
+  const double* g2_ptr = g2_mat.begin();
+
+  double* ll_ptr = ll_obs.begin();
+  double* p1_ptr = p1.begin();
+  double* p2_ptr = p2.begin();
+  double* p3_ptr = p3.begin();
+
+  for (int m = 0; m < M; ++m) {
+    const double* th_col = th_ptr + static_cast<size_t>(cs0[m]) * S;
+    const size_t j_off   = static_cast<size_t>(item0[m]) * S;
+    const double* bt_col = bt_ptr + j_off;
+    const double* g1_col = g1_ptr + j_off;
+    const double* g2_col = g2_ptr + j_off;
+    const size_t m_off   = static_cast<size_t>(m) * S;
+    const int y          = y_voeten[m];
+
+    for (int s = 0; s < S; ++s) {
+      const double eta = bt_col[s] * th_col[s];
+      const double l1  = R::pnorm(g1_col[s] - eta, 0.0, 1.0, 1, 1);
+      const double l2  = log_diff_pnorm(g1_col[s] - eta, g2_col[s] - eta);
+      const double l3  = R::pnorm(g2_col[s] - eta, 0.0, 1.0, 0, 1);
+      p1_ptr[m_off + s] = std::exp(l1);
+      p2_ptr[m_off + s] = std::exp(l2);
+      p3_ptr[m_off + s] = std::exp(l3);
+      ll_ptr[m_off + s] = (y == 1) ? l1 : ((y == 2) ? l2 : l3);
+    }
+  }
+  return List::create(
+    Named("ll_obs") = ll_obs,
+    Named("p1")     = p1,
+    Named("p2")     = p2,
+    Named("p3")     = p3
+  );
+}

@@ -57,19 +57,26 @@ cs_path <- sort(existing_cs, decreasing = TRUE)[1]
 set_cmdstan_path(cs_path)
 cat("Active CmdStan path:", cmdstan_path(), "| version:", cmdstan_version(), "\n\n")
 
-# 3. Install idealstan >= 1.1 (includes discrim_corr = TRUE Gaussian copula)
-need_idealstan <- !requireNamespace("idealstan", quietly = TRUE) ||
-  packageVersion("idealstan") < "1.1"
+# 3. Install idealstan >= 1.1 with gp_kernel = "matern52" & discrim_corr = TRUE
+force_reinstall <- Sys.getenv("FORCE_REINSTALL_IDEALSTAN", unset = "0") == "1"
+has_gp_kernel <- requireNamespace("idealstan", quietly = TRUE) &&
+  ("gp_kernel" %in% names(formals(idealstan::id_estimate)))
+need_idealstan <- force_reinstall ||
+  !requireNamespace("idealstan", quietly = TRUE) ||
+  packageVersion("idealstan") < "1.1" ||
+  !has_gp_kernel
 
 if (need_idealstan) {
-  cat("Installing idealstan >= 1.1 from GitHub (saudiwin/idealstan)...\n")
+  cat("Installing latest idealstan from GitHub (saudiwin/idealstan)...\n")
   remotes::install_github("saudiwin/idealstan", lib = r_lib_dir,
-                          dependencies = TRUE, upgrade = "never")
+                          dependencies = TRUE, upgrade = "never", force = TRUE)
 }
 
 library(idealstan)
-cat("Installed idealstan version:", as.character(packageVersion("idealstan")), "\n")
-stopifnot(packageVersion("idealstan") >= "1.1")
+cat("Installed idealstan version:", as.character(packageVersion("idealstan")),
+    "| has gp_kernel:", "gp_kernel" %in% names(formals(idealstan::id_estimate)), "\n")
+stopifnot(packageVersion("idealstan") >= "1.1",
+          "gp_kernel" %in% names(formals(idealstan::id_estimate)))
 
 # 4. Pre-compile irt_standard_map.stan ONCE with STAN_THREADS=true and O3
 #    so parallel SLURM array tasks reuse the compiled binary cleanly.

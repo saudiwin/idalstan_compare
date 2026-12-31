@@ -98,6 +98,9 @@ make_label <- function(s) {
   corr_lbl <- if (isTRUE(s$discrim_corr)) " + corr" else ""
   tp_lbl   <- recode(s$time_proc, random_walk = "RW", GP = "GP", AR1 = "AR1",
                      splines = "Splines", none = "Static")
+  if (identical(s$time_proc, "GP") && identical(s$gp_kernel, "matern52")) {
+    tp_lbl <- "GP Matern 5/2"
+  }
   era_lbl  <- if (s$era == "modern") " [1990-2023]" else ""
   paste0(spec_lbl, corr_lbl, " (", tp_lbl, ")", era_lbl)
 }
@@ -147,6 +150,7 @@ master_tbl <- map_dfr(fits_all, function(f) {
     era              = s$era,
     method           = s$fit_method,
     time_proc        = s$time_proc,
+    gp_kernel        = if (!is.null(s$gp_kernel)) s$gp_kernel else NA_character_,
     spec             = s$spec,
     discrim_corr     = s$discrim_corr,
     discrim_bound    = if (!is.null(s$discrim_bound)) s$discrim_bound else NA_real_,

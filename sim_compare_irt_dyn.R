@@ -130,9 +130,11 @@ n_boot             <- env_int("N_BOOT", 200L)
 compute_loo        <- env_lgl("COMPUTE_LOO", TRUE)
 loo_chunk_size     <- env_int("LOO_CHUNK_SIZE", 4000L)
 emirt_loo_draws    <- env_int("EMIRT_LOO_DRAWS", 1000L)
+gp_kernel          <- env_str("GP_KERNEL", "exp_quad")
 cmdstan_path_user  <- env_str("CMDSTAN_PATH", "")
 
 stopifnot(time_process %in% c("random", "GP", "splines", "AR"))
+stopifnot(gp_kernel %in% c("exp_quad", "matern52"))
 stopifnot(abs(true_discrim_corr) < 1)
 
 if (!missingness) {
@@ -200,8 +202,9 @@ cat("===========================================================================
 cat("Dynamic IRT Simulation Comparison (sim_compare_irt_dyn.R)\n")
 cat(sprintf("  ITER = %d | NSIMS = %d | NPERSON = %d | NITEM = %d | T = %d\n",
             sim_iter, n_sims, n_persons, n_items, time_points))
-cat(sprintf("  TIMEPROC = %s | TIMESD = %g | TRUECOEF = %g\n",
-            time_process, time_sd_input, true_coef))
+cat(sprintf("  TIMEPROC = %s%s | TIMESD = %g | TRUECOEF = %g\n",
+            time_process, if (time_process == "GP") sprintf(" (gp_kernel=%s)", gp_kernel) else "",
+            time_sd_input, true_coef))
 cat(sprintf("  MISSING = %s | DISCRIM_CORR = %g | INCLUDE_MISS_ITEMS = %s | FIT_DISCRIM_CORR = %s\n",
             missingness, true_discrim_corr, include_miss_items, fit_discrim_corr))
 cat(sprintf("  Active groups: idealstan=%s, emIRT=%s, MCMCpack=%s | PSIS-LOO=%s\n",
@@ -361,23 +364,55 @@ paired_elpd_diff <- function(elpd_m, elpd_ref) {
   c(diff = sum(d), se = sqrt(length(d) * var(d)))
 }
 
-# Exact oracle out-of-sample ELPD & KL divergence from true DGP probabilities
-# (free of variational PSIS-LOO p_loo under-dispersion bias)
+# Exact out-of-sample expected ROC-AUC in O(N log N) time (with tie handling).
+# Reduces identically to Mann-Whitney U when w1 is binary 0/1, and equals the
+# exact analytical out-of-sample ROC-AUC when w1 = true DGP probabilities.
+compute_weighted_auc <- function(w1, score) {
+  ok <- is.finite(w1) & is.finite(score)
+  w1 <- w1[ok]
+  score <- score[ok]
+  if (length(w1) < 2L) return(NA_real_)
+  w0 <- 1 - w1
+  W1 <- sum(w1)
+  W0 <- sum(w0)
+  if (W1 <= 0 || W0 <= 0) return(NA_real_)
+  ord <- order(score)
+  s   <- score[ord]
+  w1s <- w1[ord]
+  w0s <- w0[ord]
+  rle_s <- rle(s)
+  if (length(rle_s$lengths) < length(s)) {
+    grp <- rep(seq_along(rle_s$lengths), rle_s$lengths)
+    w1g <- as.numeric(rowsum(w1s, grp, reorder = FALSE))
+    w0g <- as.numeric(rowsum(w0s, grp, reorder = FALSE))
+  } else {
+    w1g <- w1s
+    w0g <- w0s
+  }
+  cum_w0 <- cumsum(w0g)
+  below  <- c(0, cum_w0[-length(cum_w0)])
+  sum(w1g * (below + 0.5 * w0g)) / (W1 * W0)
+}
+
+# Exact oracle out-of-sample ELPD, KL divergence, PCC, and ROC-AUC from true
+# DGP probabilities (free of variational PSIS-LOO p_loo under-dispersion bias)
 empty_oracle_summary <- function() {
   list(
     oracle_elpd_obs   = NA_real_,
     kl_div_obs        = NA_real_,
     pcc_obs           = NA_real_,
+    auc_obs           = NA_real_,
     oracle_elpd_joint = NA_real_,
     kl_div_joint      = NA_real_,
-    pcc_joint         = NA_real_
+    pcc_joint         = NA_real_,
+    auc_abs           = NA_real_
   )
 }
 
 compute_oracle_obs <- function(p_true, prob_fn, chunk_size = loo_chunk_size) {
   N_c <- length(p_true)
   if (!has_loo || N_c < 2L || any(!is.finite(p_true))) {
-    return(c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_))
+    return(c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_, auc = NA_real_))
   }
   tryCatch({
     p_hat <- numeric(N_c)
@@ -392,14 +427,15 @@ compute_oracle_obs <- function(p_true, prob_fn, chunk_size = loo_chunk_size) {
     elpd_o <- sum(p_t * log(p_h) + (1 - p_t) * log(1 - p_h))
     ceil_o <- sum(p_t * log(p_t) + (1 - p_t) * log(1 - p_t))
     pcc_o  <- mean(ifelse(p_hat >= 0.5, p_true, 1 - p_true))
-    c(elpd = elpd_o, kl = (ceil_o - elpd_o) / N_c, pcc = pcc_o)
-  }, error = function(e) c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_))
+    auc_o  <- compute_weighted_auc(p_true, p_hat)
+    c(elpd = elpd_o, kl = (ceil_o - elpd_o) / N_c, pcc = pcc_o, auc = auc_o)
+  }, error = function(e) c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_, auc = NA_real_))
 }
 
 compute_oracle_joint <- function(q_true, p_true, prob_q_fn, prob_p_fn, chunk_size = loo_chunk_size) {
   N_c <- length(q_true)
   if (!has_loo || N_c < 2L || any(!is.finite(q_true)) || any(!is.finite(p_true))) {
-    return(c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_))
+    return(c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_, auc_abs = NA_real_))
   }
   tryCatch({
     q_hat <- numeric(N_c)
@@ -433,8 +469,9 @@ compute_oracle_joint <- function(q_true, p_true, prob_q_fn, prob_p_fn, chunk_siz
       hat_0 >= hat_1 & hat_0 >= hat_2, true_0,
       ifelse(hat_2 >= hat_1, true_2, true_1)
     ))
-    c(elpd = elpd_j, kl = (ceil_j - elpd_j) / N_c, pcc = pcc_j)
-  }, error = function(e) c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_))
+    auc_a  <- compute_weighted_auc(q_true, q_hat)
+    c(elpd = elpd_j, kl = (ceil_j - elpd_j) / N_c, pcc = pcc_j, auc_abs = auc_a)
+  }, error = function(e) c(elpd = NA_real_, kl = NA_real_, pcc = NA_real_, auc_abs = NA_real_))
 }
 
 empty_ess_summary <- function() {
@@ -550,9 +587,11 @@ make_placeholder_df <- function(person_time_grid, model_name, time_elapsed_sec,
       oracle_elpd_obs     = NA_real_,
       kl_div_obs          = NA_real_,
       pcc_obs             = NA_real_,
+      auc_obs             = NA_real_,
       oracle_elpd_joint   = NA_real_,
       kl_div_joint        = NA_real_,
       pcc_joint           = NA_real_,
+      auc_abs             = NA_real_,
       loo_bias_obs        = NA_real_,
       loo_bias_joint      = NA_real_
     )
@@ -655,9 +694,11 @@ attach_model_meta <- function(df, true_ideal, uses_miss_items, fits_discrim_corr
       oracle_elpd_obs      = oracle_res$oracle_elpd_obs,
       kl_div_obs           = oracle_res$kl_div_obs,
       pcc_obs              = oracle_res$pcc_obs,
+      auc_obs              = oracle_res$auc_obs,
       oracle_elpd_joint    = oracle_res$oracle_elpd_joint,
       kl_div_joint         = oracle_res$kl_div_joint,
       pcc_joint            = oracle_res$pcc_joint,
+      auc_abs              = oracle_res$auc_abs,
       loo_bias_obs         = loo_obs$elpd_loo - oracle_res$oracle_elpd_obs,
       loo_bias_joint       = loo_joint$elpd_loo - oracle_res$oracle_elpd_joint
     )
@@ -802,6 +843,7 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
       oracle_res$oracle_elpd_obs <- unname(o_obs["elpd"])
       oracle_res$kl_div_obs      <- unname(o_obs["kl"])
       oracle_res$pcc_obs         <- unname(o_obs["pcc"])
+      oracle_res$auc_obs         <- unname(o_obs["auc"])
     }
 
     if (uses_miss_items && !is.null(loo_joint_df) && nrow(loo_joint_df) > 1L) {
@@ -858,6 +900,7 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
         oracle_res$oracle_elpd_joint <- unname(o_jnt["elpd"])
         oracle_res$kl_div_joint      <- unname(o_jnt["kl"])
         oracle_res$pcc_joint         <- unname(o_jnt["pcc"])
+        oracle_res$auc_abs           <- unname(o_jnt["auc_abs"])
       }
     }
   }
@@ -922,6 +965,9 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
     const_type        = pin_spec$const_type,
     seed              = task_seed
   )
+  if ("gp_kernel" %in% names(formals(idealstan::id_estimate))) {
+    est_args$gp_kernel <- gp_kernel
+  }
   if (identical(pin_spec$const_type, "items")) {
     est_args$restrict_N_high  <- pin_spec$restrict_N_high
     est_args$restrict_sd_high <- pin_spec$restrict_sd_high
@@ -1079,6 +1125,7 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
           oracle_res$oracle_elpd_obs <- unname(o_obs["elpd"])
           oracle_res$kl_div_obs      <- unname(o_obs["kl"])
           oracle_res$pcc_obs         <- unname(o_obs["pcc"])
+          oracle_res$auc_obs         <- unname(o_obs["auc"])
         }
 
         if (missingness && !is.null(sa_mat) && !is.null(ai_mat) &&
@@ -1134,6 +1181,7 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
             oracle_res$oracle_elpd_joint <- unname(o_jnt["elpd"])
             oracle_res$kl_div_joint      <- unname(o_jnt["kl"])
             oracle_res$pcc_joint         <- unname(o_jnt["pcc"])
+            oracle_res$auc_abs           <- unname(o_jnt["auc_abs"])
           }
         }
       }
@@ -1412,6 +1460,7 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
       oracle_res$oracle_elpd_obs <- unname(o_obs["elpd"])
       oracle_res$kl_div_obs      <- unname(o_obs["kl"])
       oracle_res$pcc_obs         <- unname(o_obs["pcc"])
+      oracle_res$auc_obs         <- unname(o_obs["auc"])
     }
 
     if (uses_miss_items && length(miss_col_idx) > 0L &&
@@ -1466,6 +1515,7 @@ fit_emirt_model <- function(rc_matrix, bill_session, startlegis, endlegis,
         oracle_res$oracle_elpd_joint <- unname(o_jnt["elpd"])
         oracle_res$kl_div_joint      <- unname(o_jnt["kl"])
         oracle_res$pcc_joint         <- unname(o_jnt["pcc"])
+        oracle_res$auc_abs           <- unname(o_jnt["auc_abs"])
       }
     }
   }
@@ -1507,7 +1557,7 @@ simulate_task <- function(task_id) {
   num_ids             <- 1L
 
   # --- Simulate dataset with idealstan >= 1.1 ---
-  sim_data <- id_sim_gen(
+  sim_gen_args <- list(
     num_person      = n_persons,
     num_items       = n_items,
     time_sd         = time_sd_eff,
@@ -1521,6 +1571,10 @@ simulate_task <- function(task_id) {
     time_points     = time_points,
     spline_degree   = spline_degree
   )
+  if ("gp_kernel" %in% names(formals(idealstan::id_sim_gen))) {
+    sim_gen_args$gp_kernel <- gp_kernel
+  }
+  sim_data <- do.call(id_sim_gen, sim_gen_args)
 
   true_reg_discrim <- as.numeric(sim_data@simul_data$true_reg_discrim)
   true_abs_discrim <- as.numeric(sim_data@simul_data$true_abs_discrim)
@@ -1991,11 +2045,26 @@ simulate_task <- function(task_id) {
       time_points = as.integer(time_points),
       time_sd     = time_sd_input,
       time_process = time_process,
+      gp_kernel    = if (time_process == "GP") gp_kernel else NA_character_,
       missingness  = missingness,
       true_discrim_corr = true_discrim_corr,
       emp_discrim_corr  = emp_discrim_corr,
       missing_rate      = miss_rate
     )
+
+  # Independent null downstream outcome (true_coef = 0) on the exact same
+  # (true_ideal_point, covar) grid for downstream hypothesis-testing ROC-AUC
+  null_grid <- tibble(
+    person_id    = true_ideal$person_id,
+    time_id      = true_ideal$time_id,
+    outcome_null = rnorm(
+      n    = nrow(true_ideal),
+      mean = -2 - 1 * true_ideal$true_ideal_point + 3 * true_ideal$covar
+    )
+  )
+  combined_ideal_points <- left_join(
+    combined_ideal_points, null_grid, by = c("person_id", "time_id")
+  )
 
   # Downstream latent regression per model (standardize predictor to SD = 1
   # to match true_ideal_point and prevent shrinkage-driven slope inflation)
@@ -2004,21 +2073,32 @@ simulate_task <- function(task_id) {
       m_name <- this_data$model[1]
       ok_rows <- is.finite(this_data$ideal_point) &
         is.finite(this_data$outcome) &
+        is.finite(this_data$outcome_null) &
         is.finite(this_data$covar)
       if (sum(ok_rows) >= 10 && sd(this_data$ideal_point[ok_rows]) > 0) {
         reg_df <- this_data[ok_rows, , drop = FALSE]
         reg_df$ip_std <- as.numeric(scale(reg_df$ideal_point))
-        c2 <- lm(outcome ~ ip_std * covar, data = reg_df)
-        c3 <- summary(c2)$coefficients
-        if (nrow(c3) >= 4) {
+        c2      <- lm(outcome ~ ip_std * covar, data = reg_df)
+        c3      <- summary(c2)$coefficients
+        c2_null <- lm(outcome_null ~ ip_std * covar, data = reg_df)
+        c3_null <- summary(c2_null)$coefficients
+        if (nrow(c3) >= 4 && nrow(c3_null) >= 4) {
           return(tibble(
-            est_coef      = unname(c3[4, 1]),
-            est_coef_pval = unname(c3[4, 4]),
-            model         = m_name
+            est_coef           = unname(c3[4, 1]),
+            est_coef_pval      = unname(c3[4, 4]),
+            est_coef_null      = unname(c3_null[4, 1]),
+            est_coef_pval_null = unname(c3_null[4, 4]),
+            model              = m_name
           ))
         }
       }
-      tibble(est_coef = NA_real_, est_coef_pval = NA_real_, model = m_name)
+      tibble(
+        est_coef           = NA_real_,
+        est_coef_pval      = NA_real_,
+        est_coef_null      = NA_real_,
+        est_coef_pval_null = NA_real_,
+        model              = m_name
+      )
     }) %>%
     bind_rows()
 

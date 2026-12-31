@@ -43,6 +43,7 @@ mkdir -p "${TMPDIR}"
 
 export DATA_RDS="${PROJECT_DIR}/data/unga/unga_merged_1946_2023.rds"
 export GP_FIT="${PROJECT_DIR}/results/gp/unga_full_grmmix_mar_indep_gp_mcmc_fit.rds"
+export GP_MATERN52_FIT="${PROJECT_DIR}/results/gp/unga_full_grmmix_mar_indep_gpmatern52_mcmc_fit.rds"
 export RW_FIT="${PROJECT_DIR}/results/rw/unga_full_grmmix_mar_indep_rw_mcmc_fit.rds"
 export BSV_FIT="${PROJECT_DIR}/results/voeten_bsv/unga_full_bsv2017_mar_mcmc_fit.rds"
 export CACHE_DIR="${PROJECT_DIR}/results/loo_cache"
