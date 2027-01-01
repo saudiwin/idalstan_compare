@@ -925,7 +925,7 @@ fit_mcmcpack_model <- function(mat, item_time_map_in, model_name,
 # --- Estimator 2: idealstan (HMC / Pathfinder / Laplace; indep / corr) -------
 fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_flag,
                                 model_name, time_process_ideal, time_sd_eff,
-                                spline_degree, person_sd_use,
+                                spline_degree, person_sd_use, spline_sd_use,
                                 gp_rho_use, gp_alpha_use,
                                 pin_spec, task_seed,
                                 true_ideal, true_reg, true_abs,
@@ -967,6 +967,9 @@ fit_idealstan_model <- function(sim_data, model_type, use_method, discrim_corr_f
   )
   if ("gp_kernel" %in% names(formals(idealstan::id_estimate))) {
     est_args$gp_kernel <- gp_kernel
+  }
+  if ("spline_sd" %in% names(formals(idealstan::id_estimate))) {
+    est_args$spline_sd <- spline_sd_use
   }
   if (identical(pin_spec$const_type, "items")) {
     est_args$restrict_N_high  <- pin_spec$restrict_N_high
@@ -1547,13 +1550,16 @@ simulate_task <- function(task_id) {
   # Matched DGP & estimation hyperparameters across time processes:
   #   - GP: realistic length-scale (gp_rho=0.20 -> mean rho=5 periods) and
   #     marginal SD (gp_alpha=0.75/1.50 -> mean SD=1.33/0.67, total_sd ~ 1.8-2.2)
-  #   - Splines: spline_basis_sd=2.5 offsets B-spline partition-of-unity variance
-  #     contraction so total_sd ~ 1.9 (matching AR(1) and Random Walk SNR)
+  #   - Splines: persistent person baseline (ideal_pts_sd=1.5) plus centered
+  #     B-spline deviations (spline_basis_sd=1.0 for deg 2, 1.5 for deg 3),
+  #     matching l_splines_map.stan (L_full[s] + (sp - mean(sp))) 1-to-1 via
+  #     person_sd=1.5 and spline_sd=spline_basis_sd_use.
   gp_rho_use          <- 0.20
   gp_alpha_use        <- if (time_process == "GP" && time_sd_eff >= 1) 0.75 else if (time_process == "GP") 1.50 else 0.50
-  ideal_pts_sd_use    <- if (time_process == "GP") 1.5 else 1.0
-  spline_basis_sd_use <- 2.5
-  person_sd_use       <- if (time_process == "splines") spline_basis_sd_use else ideal_pts_sd_use
+  ideal_pts_sd_use    <- if (time_process %in% c("GP", "splines")) 1.5 else 1.0
+  spline_basis_sd_use <- if (time_process == "splines" && time_sd_input >= 1) 1.5 else 1.0
+  person_sd_use       <- ideal_pts_sd_use
+  spline_sd_use       <- spline_basis_sd_use
   num_ids             <- 1L
 
   # --- Simulate dataset with idealstan >= 1.1 ---
@@ -1854,6 +1860,7 @@ simulate_task <- function(task_id) {
         time_sd_eff        = time_sd_eff,
         spline_degree      = spline_degree,
         person_sd_use      = person_sd_use,
+        spline_sd_use      = spline_sd_use,
         gp_rho_use         = gp_rho_use,
         gp_alpha_use       = gp_alpha_use,
         pin_spec           = pin_spec,
@@ -2030,6 +2037,8 @@ simulate_task <- function(task_id) {
   # ----------------------------------------------------------------------------
   # E. Combine estimates, merge truth, and run downstream regression
   # ----------------------------------------------------------------------------
+  gp_kernel_meta <- if (identical(time_process, "GP")) gp_kernel else NA_character_
+
   combined_ideal_points <- bind_rows(model_results) %>%
     left_join(paired_loo_tbl, by = "model") %>%
     left_join(true_ideal, by = c("person_id", "time_id")) %>%
@@ -2045,7 +2054,7 @@ simulate_task <- function(task_id) {
       time_points = as.integer(time_points),
       time_sd     = time_sd_input,
       time_process = time_process,
-      gp_kernel    = if (time_process == "GP") gp_kernel else NA_character_,
+      gp_kernel    = gp_kernel_meta,
       missingness  = missingness,
       true_discrim_corr = true_discrim_corr,
       emp_discrim_corr  = emp_discrim_corr,
